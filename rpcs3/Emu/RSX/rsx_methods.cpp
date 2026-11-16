@@ -1621,6 +1621,10 @@ namespace rsx
 		methods[GCM_SET_DRIVER_OBJECT]                    = nullptr;
 		methods[FIFO::FIFO_DRAW_BARRIER >> 2]             = nullptr;
 
+		// Subchannel 2, which the libgcm linked into ps2_emu.self initializes like the others (its object with
+		// handle 0, then the object's context methods). The emulator has no object there; its methods are accepted.
+		bind_array(0x4000 >> 2, 1, 0x2000 >> 2, nullptr);
+
 		bind_array(GCM_FLIP_HEAD, 1, 2, nullptr);
 		bind_array(GCM_DRIVER_QUEUE, 1, 8, nullptr);
 

@@ -995,9 +995,12 @@ namespace rsx
 			return decode<NV4097_SET_BEGIN_END>().primitive();
 		}
 
+		// The libgcm linked into ps2_emu.self binds its semaphore context DMA objects with handle 0, the objects
+		// lv1's driver creates for the partition; they are the semaphore area of the context's reports.
 		u32 semaphore_context_dma_406e() const
 		{
-			return decode<NV406E_SET_CONTEXT_DMA_SEMAPHORE>().context_dma();
+			const u32 handle = decode<NV406E_SET_CONTEXT_DMA_SEMAPHORE>().context_dma();
+			return handle ? handle : u32{CELL_GCM_CONTEXT_DMA_SEMAPHORE_R};
 		}
 
 		u32 semaphore_offset_406e() const
@@ -1007,7 +1010,8 @@ namespace rsx
 
 		u32 semaphore_context_dma_4097() const
 		{
-			return decode<NV4097_SET_CONTEXT_DMA_SEMAPHORE>().context_dma();
+			const u32 handle = decode<NV4097_SET_CONTEXT_DMA_SEMAPHORE>().context_dma();
+			return handle ? handle : u32{CELL_GCM_CONTEXT_DMA_SEMAPHORE_RW};
 		}
 
 		u32 semaphore_offset_4097() const
