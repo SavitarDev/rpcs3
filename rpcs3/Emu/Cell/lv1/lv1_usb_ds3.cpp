@@ -1,0 +1,347 @@
+#include "stdafx.h"
+#include "lv1_usb.h"
+
+#include "Emu/Io/pad_types.h"
+#include "Input/pad_thread.h"
+
+LOG_CHANNEL(lv1_ds3);
+
+// The DualShock 3 wired to a USB port (Sony's "PLAYSTATION(R)3 Controller", 054c:0268): a full-speed HID device
+// with an interrupt IN endpoint for its input report and an interrupt OUT one for its output report (LEDs,
+// rumble). Its descriptors and reports are public: what the device reports over USB (as Linux's hid-sony and
+// usbhid read it) and the feature reports the PS3 uses with it.
+//
+// ps2_emu's pad driver (its "usbpad", the state machine at 0x13b70) reads feature report 0x01 and takes bytes 3
+// and 4 as the pad's kind (0x0b0c a DualShock 3, 0x0817 another), sends feature report 0xf8, reads 0xf2 and turns
+// the input reports on with feature report 0xf4 (42 0c 00 00) before it polls the IN endpoint.
+namespace
+{
+	const std::vector<u8> s_device_descriptor
+	{
+		18, 1, 0x00, 0x02, // USB 2.0
+		0, 0, 0, 64, // class in the interfaces, endpoint 0 of 64 bytes
+		0x4c, 0x05, 0x68, 0x02, // 054c:0268
+		0x00, 0x01, // bcdDevice 1.00
+		1, 2, 0, // manufacturer, product, no serial number
+		1, // one configuration
+	};
+
+	// The HID report descriptor (148 bytes): input report 1 (buttons, sticks, pressures, motion), feature
+	// reports 2, 0xee and 0xef, output report 1
+	const std::vector<u8> s_report_descriptor
+	{
+		0x05, 0x01, 0x09, 0x04, 0xa1, 0x01, 0xa1, 0x02, 0x85, 0x01, 0x75, 0x08, 0x95, 0x01, 0x15, 0x00,
+		0x26, 0xff, 0x00, 0x81, 0x03, 0x75, 0x01, 0x95, 0x13, 0x15, 0x00, 0x25, 0x01, 0x35, 0x00, 0x45,
+		0x01, 0x05, 0x09, 0x19, 0x01, 0x29, 0x13, 0x81, 0x02, 0x75, 0x01, 0x95, 0x0d, 0x06, 0x00, 0xff,
+		0x81, 0x03, 0x15, 0x00, 0x26, 0xff, 0x00, 0x05, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x75, 0x08, 0x95,
+		0x04, 0x35, 0x00, 0x46, 0xff, 0x00, 0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35, 0x81, 0x02,
+		0xc0, 0x05, 0x01, 0x95, 0x13, 0x09, 0x01, 0x81, 0x02, 0x95, 0x0c, 0x81, 0x01, 0x75, 0x10, 0x95,
+		0x04, 0x26, 0xff, 0x03, 0x46, 0xff, 0x03, 0x09, 0x01, 0x81, 0x02, 0xc0, 0xa1, 0x02, 0x85, 0x02,
+		0x75, 0x08, 0x95, 0x30, 0x09, 0x01, 0xb1, 0x02, 0xc0, 0xa1, 0x02, 0x85, 0xee, 0x75, 0x08, 0x95,
+		0x30, 0x09, 0x01, 0xb1, 0x02, 0xc0, 0xa1, 0x02, 0x85, 0xef, 0x75, 0x08, 0x95, 0x30, 0x09, 0x01,
+		0xb1, 0x02, 0xc0, 0xc0,
+	};
+
+	const std::vector<u8> s_configuration_descriptor
+	{
+		9, 2, 41, 0, 1, 1, 0, 0x80, 250, // one interface, bus powered, 500 mA
+		9, 4, 0, 0, 2, 3, 0, 0, 0, // interface 0: HID, two endpoints
+		9, 0x21, 0x11, 0x01, 0, 1, 0x22, static_cast<u8>(148), 0, // HID 1.11, one report descriptor of 148 bytes
+		7, 5, 0x02, 3, 64, 0, 1, // endpoint 2 OUT, interrupt, 64 bytes, every frame
+		7, 5, 0x81, 3, 64, 0, 1, // endpoint 1 IN, interrupt, 64 bytes, every frame
+	};
+
+	std::vector<u8> utf16_string(std::string_view text)
+	{
+		std::vector<u8> out{static_cast<u8>(2 + text.size() * 2), 3};
+
+		for (char c : text)
+		{
+			out.push_back(static_cast<u8>(c));
+			out.push_back(0);
+		}
+
+		return out;
+	}
+
+	struct dualshock3 final : lv1_usb_device
+	{
+		u32 player = 0;
+		bool reporting = false; // feature report 0xf4 turned the input reports on
+
+		explicit dualshock3(u32 player)
+			: player(player)
+		{
+			ensure(s_report_descriptor.size() == 148);
+		}
+
+		void reset() override
+		{
+			lv1_usb_device::reset();
+			reporting = false;
+		}
+
+		const std::vector<u8>& device_descriptor() const override { return s_device_descriptor; }
+		const std::vector<u8>& configuration_descriptor() const override { return s_configuration_descriptor; }
+
+		std::vector<u8> string_descriptor(u8 index) const override
+		{
+			switch (index)
+			{
+			case 1: return utf16_string("Sony");
+			case 2: return utf16_string("PLAYSTATION(R)3 Controller");
+			default: return lv1_usb_device::string_descriptor(index);
+			}
+		}
+
+		std::vector<u8> class_descriptor(u8 type, u8) const override
+		{
+			return type == 0x22 ? s_report_descriptor : std::vector<u8>{};
+		}
+
+		// Input report 1, 49 bytes: buttons (2..4), sticks (6..9), the pressure of the digital buttons
+		// (14..25: up, right, down, left, L2, R2, L1, R1, triangle, circle, cross, square), the power and
+		// connection state (29..31) and the motion sensors (40..47, big-endian 10-bit values centred at 512)
+		std::vector<u8> pad_report() const
+		{
+			std::vector<u8> r(49, 0);
+			r[0] = 0x01;
+			r[6] = r[7] = r[8] = r[9] = 0x80;
+
+			// PROOF OF CONCEPT: the state bytes as a wired pad reports them with a full battery, and the motion
+			// sensors at rest; not read from the host's pad
+			r[29] = 0x02; // plugged in
+			r[30] = 0xee; // charged
+			r[31] = 0x10; // USB
+			r[40] = 0x02; r[42] = 0x02; r[44] = 0x02; r[46] = 0x02;
+
+			std::lock_guard lock(pad::g_pad_mutex);
+			const auto handler = pad::get_pad_thread(true);
+
+			if (!handler)
+			{
+				return r;
+			}
+
+			const auto& pads = handler->GetPads();
+
+			if (player >= pads.size() || !pads[player] || !pads[player]->is_connected())
+			{
+				return r;
+			}
+
+			const auto& pad = pads[player];
+			u32 digital1 = 0, digital2 = 0;
+
+			// The pressure byte of each digital button, from its value (RPCS3 gives 0..255)
+			const auto pressure_index = [](u32 offset, u32 key) -> int
+			{
+				if (offset == CELL_PAD_BTN_OFFSET_DIGITAL1)
+				{
+					switch (key)
+					{
+					case CELL_PAD_CTRL_UP: return 14;
+					case CELL_PAD_CTRL_RIGHT: return 15;
+					case CELL_PAD_CTRL_DOWN: return 16;
+					case CELL_PAD_CTRL_LEFT: return 17;
+					default: return -1;
+					}
+				}
+
+				switch (key)
+				{
+				case CELL_PAD_CTRL_L2: return 18;
+				case CELL_PAD_CTRL_R2: return 19;
+				case CELL_PAD_CTRL_L1: return 20;
+				case CELL_PAD_CTRL_R1: return 21;
+				case CELL_PAD_CTRL_TRIANGLE: return 22;
+				case CELL_PAD_CTRL_CIRCLE: return 23;
+				case CELL_PAD_CTRL_CROSS: return 24;
+				case CELL_PAD_CTRL_SQUARE: return 25;
+				default: return -1;
+				}
+			};
+
+			for (const auto& button : pad->m_buttons)
+			{
+				if (button.m_offset != CELL_PAD_BTN_OFFSET_DIGITAL1 && button.m_offset != CELL_PAD_BTN_OFFSET_DIGITAL2)
+				{
+					continue;
+				}
+
+				if (button.m_pressed)
+				{
+					(button.m_offset == CELL_PAD_BTN_OFFSET_DIGITAL1 ? digital1 : digital2) |= button.m_outKeyCode;
+
+					if (const int index = pressure_index(button.m_offset, button.m_outKeyCode); index >= 0)
+					{
+						r[index] = static_cast<u8>(std::min<u16>(button.m_value, 255));
+					}
+				}
+			}
+
+			for (const auto& stick : pad->m_sticks)
+			{
+				const u8 value = static_cast<u8>(std::min<u16>(stick.m_value, 255));
+
+				switch (stick.m_offset)
+				{
+				case CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X: r[6] = value; break;
+				case CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y: r[7] = value; break;
+				case CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_X: r[8] = value; break;
+				case CELL_PAD_BTN_OFFSET_ANALOG_RIGHT_Y: r[9] = value; break;
+				default: break;
+				}
+			}
+
+			// The bits of bytes 2 and 3 are the cellPad digital words' (select, L3, R3, start, up, right, down,
+			// left; L2, R2, L1, R1, triangle, circle, cross, square), byte 4 bit 0 the PS button
+			r[2] = digital1 & 0xff;
+			r[3] = digital2 & 0xff;
+			r[4] = (digital1 & CELL_PAD_CTRL_PS) ? 1 : 0;
+			return r;
+		}
+
+		std::vector<u8> feature_report(u8 id, u16 length) const
+		{
+			std::vector<u8> r(length, 0);
+
+			if (r.empty())
+			{
+				return r;
+			}
+
+			r[0] = id;
+
+			switch (id)
+			{
+			case 0x01:
+			{
+				// PROOF OF CONCEPT: what a DualShock 3 answers starts 01 04 00 0b 0c (bytes 3..4: the kind ps2_emu
+				// tests); the bytes after those are not known to the model and read as 0
+				const u8 head[]{0x01, 0x04, 0x00, 0x0b, 0x0c};
+				std::memcpy(r.data(), head, std::min<usz>(sizeof(head), r.size()));
+				break;
+			}
+			case 0xf2:
+			{
+				// The pad's own Bluetooth device address at bytes 4..9 (f2 ff ff 00, then the address).
+				// PROOF OF CONCEPT: every pad has its own; the model's is made up.
+				const u8 head[]{0xf2, 0xff, 0xff, 0x00, 0x00, 0x19, 0xc1, 0x00, 0x00, static_cast<u8>(player + 1)};
+				std::memcpy(r.data(), head, std::min<usz>(sizeof(head), r.size()));
+				break;
+			}
+			case 0xf5:
+			{
+				// The address of the host the pad pairs with over Bluetooth (bytes 2..7): none set yet
+				r[0] = 0x01;
+				break;
+			}
+			default:
+			{
+				lv1_ds3.notice("DualShock 3: feature report 0x%02x read (%u bytes), answered with zeroes", id, length);
+				break;
+			}
+			}
+
+			return r;
+		}
+
+		// The HID class requests (HID 1.11 7.2): GET_REPORT, SET_REPORT, SET_IDLE
+		result other_request(const std::array<u8, 8>& setup, std::vector<u8>& data) override
+		{
+			const u8 request_type = setup[0];
+			const u8 request = setup[1];
+			const u8 report_type = setup[3];
+			const u8 report_id = setup[2];
+			const u16 length = setup[6] | setup[7] << 8;
+
+			if (request_type == 0xa1 && request == 0x01)
+			{
+				// After pairing, ps2_emu reads the pad with GET_REPORT of report 1 of type 2 (Output), 48 bytes.
+				// PROOF OF CONCEPT: what a DualShock 3 answers to that is not known to the model; it answers with its
+				// current input report, as for type 1 (the earlier proof of concept did the same and the buttons
+				// reached the games).
+				if (report_type == 1 || (report_type == 2 && report_id == 0x01))
+				{
+					data = pad_report();
+					data.resize(std::min<usz>(data.size(), length));
+				}
+				else if (report_type == 3)
+				{
+					data = feature_report(report_id, length);
+
+					// Linux's hid-sony turns a wired pad's input reports on by reading feature report 0xf2
+					// (sixaxis_set_operational_usb); ps2_emu also sends 0xf4. PROOF OF CONCEPT: which of the two the
+					// pad itself needs is not known; either starts the reports.
+					if (report_id == 0xf2)
+					{
+						reporting = true;
+					}
+				}
+				else
+				{
+					return result::stall;
+				}
+
+				lv1_ds3.trace("DualShock 3: GET_REPORT type %u id 0x%02x (%u bytes)", report_type, report_id, length);
+				return result::ack;
+			}
+
+			if (request_type == 0x21 && request == 0x09)
+			{
+				std::string bytes;
+
+				for (usz i = 0; i < data.size() && i < 16; i++)
+					fmt::append(bytes, " %02x", data[i]);
+
+				lv1_ds3.trace("DualShock 3: SET_REPORT type %u id 0x%02x:%s", report_type, report_id, bytes);
+
+				// Feature report 0xf4 42 0c 00 00 starts the input reports on the IN endpoint
+				if (report_type == 3 && report_id == 0xf4 && data.size() >= 2 && data[0] == 0x42 && (data[1] & 0x0c))
+				{
+					reporting = true;
+				}
+
+				return result::ack;
+			}
+
+			if (request_type == 0x21 && request == 0x0a)
+			{
+				// SET_IDLE
+				return result::ack;
+			}
+
+			return lv1_usb_device::other_request(setup, data);
+		}
+
+		result transfer(u8 endpoint, std::vector<u8>& data, u32 max) override
+		{
+			if (endpoint == 0x81)
+			{
+				if (!reporting)
+				{
+					return result::nak;
+				}
+
+				data = pad_report();
+				data.resize(std::min<usz>(data.size(), max));
+
+				return result::ack;
+			}
+
+			if (endpoint == 0x02)
+			{
+				// The output report (LEDs and rumble): taken and not acted on
+				return result::ack;
+			}
+
+			return result::stall;
+		}
+	};
+}
+
+std::shared_ptr<lv1_usb_device> lv1_usb_make_dualshock3(u32 player)
+{
+	return std::make_shared<dualshock3>(player);
+}
