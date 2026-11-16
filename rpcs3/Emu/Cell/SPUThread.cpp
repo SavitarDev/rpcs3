@@ -730,6 +730,12 @@ void spu_int_ctrl_t::set(u64 ints)
 	// notify if at least 1 bit was set
 	if (ints && ~stat.fetch_or(ints) & ints)
 	{
+		if (lv1_raise)
+		{
+			lv1_raise();
+			return;
+		}
+
 		std::shared_lock rlock(id_manager::g_mutex);
 
 		if (lv2_obj::check(tag))
@@ -2084,7 +2090,9 @@ void spu_thread::push_in_mbox(u32 value)
 		lock.unlock();
 	}
 
-	if (push_state.notify)
+	// A logical SPE of an lv1 guest waiting with interrupts enabled (get_ch_value, SPU_RdInMbox) waits on the
+	// channel without registering as its waiter: it is woken all the same
+	if (push_state.notify || lv1_translate)
 	{
 		ch_in_mbox.notify();
 	}
@@ -2122,11 +2130,25 @@ void spu_thread::push_in_mbox(u32 value)
 	thread_ctrl::wait_for_accurate(g_cfg.core.spu_mmio_delay_enabled ? +g_cfg.core.spu_mmio_delay : 3);
 }
 
-void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
+void spu_thread::do_dma_transfer(spu_thread* _this, spu_mfc_cmd args, u8* ls)
 {
 	perf_meter<"DMA"_u32> perf_;
 
 	const bool is_get = (args.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK | MFC_START_MASK)) == MFC_GET_CMD;
+
+	if (_this && _this->lv1_translate)
+	{
+		// The effective address is the partition's, 64 bits wide
+		const u64 ea = u64{args.eah} << 32 | args.eal;
+		args.eal = _this->lv1_translate(ea, args.size, !is_get, ls + (args.lsa & 0x3ffff));
+		args.eah = 0;
+
+		if (args.eal == umax)
+		{
+			// A device's registers, which the access has reached already
+			return;
+		}
+	}
 
 	u32 eal = args.eal;
 	u32 lsa = args.lsa & 0x3ffff;
@@ -2948,7 +2970,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 	static_assert(sizeof(v128) % sizeof(list_element) == 0);
 
 	spu_mfc_cmd transfer;
-	transfer.eah  = 0;
+	transfer.eah  = args.eah;
 	transfer.tag  = args.tag;
 	transfer.cmd  = MFC{static_cast<u8>(args.cmd & ~0xf)};
 
@@ -2960,7 +2982,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 
 	u8 optimization_compatible = transfer.cmd & (MFC_GET_CMD | MFC_PUT_CMD);
 
-	if (spu_log.trace || g_cfg.core.spu_accurate_dma || g_cfg.core.mfc_debug)
+	if (spu_log.trace || g_cfg.core.spu_accurate_dma || g_cfg.core.mfc_debug || lv1_translate)
 	{
 		optimization_compatible = 0;
 	}
@@ -3956,6 +3978,14 @@ bool spu_thread::do_mfc(bool can_escape, bool must_finish)
 		pending = false;
 		exec_mask = get_exec_mask();
 
+		// The logical SPEs of an lv1 guest do their commands in order: with a postponed first command, ps2_emu's
+		// "sif" program waited on its tags for milliseconds at every bridge register access the IOP made. (The
+		// mask shuffles the order when mfc_transfers_shuffling is set, which lv1_load_guest_os does.)
+		if (lv1_translate)
+		{
+			exec_mask = 0xffff;
+		}
+
 		static_cast<void>(std::remove_if(mfc_queue + 0, mfc_queue + mfc_size, process_command));
 
 		mfc_size -= removed;
@@ -3998,6 +4028,14 @@ bool spu_thread::do_mfc(bool can_escape, bool must_finish)
 	}
 
 	return false;
+}
+
+// Whether MFC commands are queued (mfc_transfers_shuffling) rather than done when issued. A logical SPE of an lv1
+// guest whose event mask has none of the events that interrupts need to be busy-checked for (signal interrupts
+// only) does them when issued: with one queued, the recompiler's block entries keep escaping until it is done.
+static bool mfc_shuffling_used(const spu_thread& spu)
+{
+	return g_cfg.core.mfc_transfers_shuffling && (!spu.lv1_translate || spu.ch_events.load().mask & SPU_EVENT_INTR_BUSY_CHECK);
 }
 
 bool spu_thread::check_mfc_interrupts(u32 next_pc)
@@ -4357,6 +4395,13 @@ bool spu_thread::process_mfc_cmd()
 
 	spu::scheduler::concurrent_execution_watchdog watchdog(*this);
 	spu_log.trace("DMAC: (%s)", ch_mfc_cmd);
+
+	if (lv1_translate && (ch_mfc_cmd.cmd == MFC_GETLLAR_CMD || ch_mfc_cmd.cmd == MFC_PUTLLC_CMD || ch_mfc_cmd.cmd == MFC_PUTLLUC_CMD || ch_mfc_cmd.cmd == MFC_PUTQLLUC_CMD))
+	{
+		// The atomic commands reach memory without do_dma_transfer; their effective address is the partition's
+		ch_mfc_cmd.eal = lv1_translate(u64{ch_mfc_cmd.eah} << 32 | ch_mfc_cmd.eal, 128, ch_mfc_cmd.cmd != MFC_GETLLAR_CMD, nullptr);
+		ch_mfc_cmd.eah = 0;
+	}
 
 	switch (ch_mfc_cmd.cmd)
 	{
@@ -4981,9 +5026,18 @@ bool spu_thread::process_mfc_cmd()
 		{
 			bool do_mfc_now = false;
 
+			if (lv1_translate && !mfc_size && !mfc_shuffling_used(*this))
+			{
+				// A logical SPE of an lv1 guest. Barriers and fences order a command after the queued ones; with none
+				// queued, what is left in the masks from an earlier queue (or an earlier program on the SPE) blocks
+				// nothing. Left as it was, a PUTF of ps2_emu's "sif" program went to a queue nothing drains here.
+				mfc_barrier = 0;
+				mfc_fence = 0;
+			}
+
 			if (do_dma_check(ch_mfc_cmd)) [[likely]]
 			{
-				if (!g_cfg.core.mfc_transfers_shuffling)
+				if (!mfc_shuffling_used(*this))
 				{
 					if (ch_mfc_cmd.size)
 					{
@@ -5057,7 +5111,7 @@ bool spu_thread::process_mfc_cmd()
 
 			if (do_dma_check(cmd)) [[likely]]
 			{
-				if (!g_cfg.core.mfc_transfers_shuffling)
+				if (!mfc_shuffling_used(*this))
 				{
 					if (!cmd.size || do_list_transfer(cmd)) [[likely]]
 					{
@@ -5599,6 +5653,54 @@ s64 spu_thread::get_ch_value(u32 ch)
 			state += cpu_flag::wait;
 		}
 
+		if (lv1_translate && interrupts_enabled)
+		{
+			// A logical SPE of an lv1 guest (the emulator's other SPUs are left as they are).
+			// An SPE stalled on a channel with interrupts enabled takes them: SRR0 is the rdch, which runs again
+			// after iret. ps2_emu's "sif" program (the PS2 bridge's driver) waits for the PPE's requests that way
+			// and gets the bridge's interrupt notifications as SPU interrupts. Nothing is popped before the
+			// interrupt is taken, so no word of the mailbox is lost.
+			while (true)
+			{
+				if (u32 out = 0; const uint old_count = ch_in_mbox.try_pop(out))
+				{
+					if (old_count == 4 /* SPU_IN_MBOX_THRESHOLD */)
+					{
+						int_ctrl[2].set(SPU_INT2_STAT_SPU_MAILBOX_THRESHOLD_INT);
+					}
+
+					state -= cpu_flag::wait;
+					return out;
+				}
+
+				if (const u32 mask = ch_events.load().mask & SPU_EVENT_INTR_BUSY_CHECK)
+				{
+					// Events that are only seen when asked for (the decrementer's)
+					get_events(mask);
+				}
+
+				if (ch_events.load().count && check_mfc_interrupts(pc))
+				{
+					state -= cpu_flag::wait;
+					spu_runtime::g_escape(this);
+				}
+
+				if (is_stopped())
+				{
+					return -1;
+				}
+
+				// Woken by a write to the mailbox (spu_channel_4_t::push notifies its first word), at the latest
+				// after 50 us for the events, which do not wake a thread outside their own channel
+				const u32 old = utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0].load();
+
+				if (!ch_in_mbox.get_count())
+				{
+					thread_ctrl::wait_on(utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0], old, 50);
+				}
+			}
+		}
+
 		while (true)
 		{
 			if (state & cpu_flag::pending)
@@ -5641,8 +5743,10 @@ s64 spu_thread::get_ch_value(u32 ch)
 		// 	return out;
 		// }
 
-		if (state & cpu_flag::pending || mfc_queued_ops_timeout)
+		if (state & cpu_flag::pending || mfc_queued_ops_timeout || (lv1_translate && mfc_size && !mfc_shuffling_used(*this)))
 		{
+			// A logical SPE of an lv1 guest that does its commands when issued still queues those a barrier or
+			// fence holds back; waiting for their tags is what lets them go
 			mfc_queued_ops_timeout = 0;
 			do_mfc();
 		}
@@ -5722,6 +5826,16 @@ s64 spu_thread::get_ch_value(u32 ch)
 
 		if (events.count)
 		{
+			return events.events & mask1;
+		}
+
+		if (lv1_translate && events.events & mask1)
+		{
+			// A logical SPE of an lv1 guest (the emulator's other SPUs are left as they are).
+			// On the SPE the channel can be read while an enabled event is pending (CBE Handbook, SPU Event
+			// Facility): its count follows the events, it is not a one-shot. ps2_emu's "sif" program enters its
+			// interrupt handler with S1 pending and reads the channel first; with the count consumed it slept there
+			// for good, with the PPE's request unread.
 			return events.events & mask1;
 		}
 
