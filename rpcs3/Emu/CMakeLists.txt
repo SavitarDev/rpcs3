@@ -199,6 +199,17 @@ target_sources(rpcs3_emu PRIVATE
     Cell/SPUCommonRecompiler.cpp
     Cell/SPULLVMRecompiler.cpp
     Cell/SPUThread.cpp
+    Cell/lv1/lv1.cpp
+    Cell/lv1/lv1_guest_os.cpp
+    Cell/lv1/lv1_bdvd.cpp
+    Cell/lv1/lv1_iso9660.cpp
+    Cell/lv1/lv1_disk.cpp
+    Cell/lv1/lv1_flash.cpp
+    Cell/lv1/lv1_usb_ds3.cpp
+    Cell/lv1/lv1_usb_bt.cpp
+    Cell/lv1/lv1_gpu.cpp
+    Cell/lv1/ps2_bridge.cpp
+    Cell/lv1/lv1_usb.cpp
     Cell/lv2/lv2.cpp
     Cell/lv2/sys_bdemu.cpp
     Cell/lv2/sys_bluetooth.cpp
