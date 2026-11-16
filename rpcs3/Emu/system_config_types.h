@@ -21,6 +21,18 @@ enum class spu_block_size_type
 	giga,
 };
 
+// How ps2_emu's PS2 hardware (the EE and its VUs, behind the PS2 bridge) is emulated
+enum class ps2_cpu_core_type
+{
+	interpreter,
+	recompiler,
+};
+
+enum class ps2_gs_renderer_type
+{
+	software,
+};
+
 enum class sleep_timers_accuracy_level
 {
 	_as_host,

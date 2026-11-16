@@ -13,6 +13,9 @@
 #include <QScreen>
 #include <QShortcut>
 #include <QStyleFactory>
+#include <QGroupBox>
+#include <QVBoxLayout>
+#include <QComboBox>
 
 #include "gui_settings.h"
 #include "qt_utils.h"
@@ -130,6 +133,43 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 	{
 		m_emu_settings->LoadSettings();
 		setWindowTitle(tr("Settings", "Settings dialog"));
+	}
+
+	//   _____   _____ ___     ______                 _       _
+	//  |  __ \ / ____|__ \   |  ____|               | |     | |
+	//  | |__) | (___    ) |  | |__   _ __ ___  _   _| | __ _| |_ ___  _ __
+	//  |  ___/ \___ \  / /   |  __| | '_ ` _ \| | | | |/ _` | __/ _ \| '__|
+	//  | |     ____) |/ /_   | |____| | | | | | |_| | | (_| | || (_) | |
+	//  |_|    |_____/|____|  |______|_| |_| |_|\__,_|_|\__,_|\__\___/|_|
+
+	// ps2_emu.self (dev_flash/ps2emu): on a CECHA01 it drives the console's own PS2 chips; here the EE, its
+	// VUs and the GS are emulated behind the PS2 bridge, and these choose how. The tab is built after the
+	// settings are loaded: its combo boxes read them.
+	{
+		QWidget* const ps2_tab = new QWidget(this);
+		QVBoxLayout* const ps2_layout = new QVBoxLayout(ps2_tab);
+
+		const auto add_combo = [&](emu_settings_type type, const QString& title, const QString& tooltip)
+		{
+			QGroupBox* const group = new QGroupBox(title, ps2_tab);
+			QVBoxLayout* const group_layout = new QVBoxLayout(group);
+			QComboBox* const combo = new QComboBox(group);
+			group_layout->addWidget(combo);
+			ps2_layout->addWidget(group);
+			EnhanceComboBox(type, combo, tooltip, group);
+		};
+
+		add_combo(emu_settings_type::PS2EECore, tr("EE Core", "PS2 Emulator"),
+			tr("How the Emotion Engine's R5900 runs.\nRecompiler is much faster. Interpreter is slower but easier to debug.", "PS2 Emulator"));
+		add_combo(emu_settings_type::PS2VUCore, tr("VU Core", "PS2 Emulator"),
+			tr("How the vector units VU0 and VU1 run.\nRecompiler is much faster. Interpreter is slower but easier to debug.", "PS2 Emulator"));
+		add_combo(emu_settings_type::PS2GSRenderer, tr("GS Renderer", "PS2 Emulator"),
+			tr("How the Graphics Synthesizer draws.\nOnly the software renderer is available for now.", "PS2 Emulator"));
+		add_combo(emu_settings_type::PS2IOPCore, tr("IOP Core", "PS2 Emulator"),
+			tr("On a CECHA01 the I/O processor is emulated by ps2_emu itself, on the PPE.\nRecompiler compiles that emulator's core with LLVM, as the console runs it natively; Interpreter runs it through the PPU interpreter.", "PS2 Emulator"));
+
+		ps2_layout->addStretch();
+		ui->tab_widget_settings->addTab(ps2_tab, tr("PS2 Emulator", "Settings dialog"));
 	}
 
 	// Discord variables

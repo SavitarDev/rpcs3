@@ -243,6 +243,12 @@ enum class emu_settings_type
 	EmulateHddSpeed,
 	EmulateBdvdSpeed,
 
+	// PS2 Emulator (ps2_emu.self)
+	PS2EECore,
+	PS2VUCore,
+	PS2GSRenderer,
+	PS2IOPCore,
+
 	// Log
 	Log,
 };

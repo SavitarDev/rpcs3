@@ -784,3 +784,32 @@ void fmt_class_string<vsync_mode>::format(std::string& out, u64 arg)
 		return unknown;
 	});
 }
+
+template <>
+void fmt_class_string<ps2_cpu_core_type>::format(std::string& out, u64 arg)
+{
+	format_enum(out, arg, [](ps2_cpu_core_type type)
+	{
+		switch (type)
+		{
+		case ps2_cpu_core_type::interpreter: return "Interpreter";
+		case ps2_cpu_core_type::recompiler: return "Recompiler";
+		}
+
+		return unknown;
+	});
+}
+
+template <>
+void fmt_class_string<ps2_gs_renderer_type>::format(std::string& out, u64 arg)
+{
+	format_enum(out, arg, [](ps2_gs_renderer_type type)
+	{
+		switch (type)
+		{
+		case ps2_gs_renderer_type::software: return "Software";
+		}
+
+		return unknown;
+	});
+}

@@ -1316,6 +1316,21 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		case ppu_decoder_type::llvm: return tr("Recompiler (LLVM)", "PPU decoder");
 		}
 		break;
+	case emu_settings_type::PS2EECore:
+	case emu_settings_type::PS2VUCore:
+	case emu_settings_type::PS2IOPCore:
+		switch (static_cast<ps2_cpu_core_type>(index))
+		{
+		case ps2_cpu_core_type::interpreter: return tr("Interpreter", "PS2 core");
+		case ps2_cpu_core_type::recompiler: return tr("Recompiler", "PS2 core");
+		}
+		break;
+	case emu_settings_type::PS2GSRenderer:
+		switch (static_cast<ps2_gs_renderer_type>(index))
+		{
+		case ps2_gs_renderer_type::software: return tr("Software", "PS2 GS renderer");
+		}
+		break;
 	case emu_settings_type::SPUDecoder:
 		switch (static_cast<spu_decoder_type>(index))
 		{

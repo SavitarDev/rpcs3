@@ -367,6 +367,18 @@ struct cfg_root : cfg::node
 		cfg::uint<0, 1024 * 512> max_files_size{ this, "Maximum SaveState Files Space (MiB)", 4096 };
 	} savestate{this};
 
+	// ps2_emu.self (dev_flash/ps2emu): how the PS2 hardware behind the PS2 bridge of a CECHA01 is emulated
+	struct node_ps2_emu : cfg::node
+	{
+		node_ps2_emu(cfg::node* _this) : cfg::node(_this, "PS2 Emulator") {}
+
+		cfg::_enum<ps2_cpu_core_type> ee_core{ this, "EE Core", ps2_cpu_core_type::recompiler };
+		cfg::_enum<ps2_cpu_core_type> vu_core{ this, "VU Core", ps2_cpu_core_type::recompiler };
+		cfg::_enum<ps2_gs_renderer_type> gs_renderer{ this, "GS Renderer", ps2_gs_renderer_type::software };
+		cfg::_enum<ps2_cpu_core_type> iop_core{ this, "IOP Core", ps2_cpu_core_type::recompiler }; // ps2_emu's own IOP interpreter (PPE code): interpreted, or compiled with LLVM
+		cfg::string disk_image{ this, "Disk Image", "" }; // The host file that holds the sectors of the PS3's hard disk (lv1_disk.h)
+	} ps2_emu{this};
+
 	struct node_misc : cfg::node
 	{
 		node_misc(cfg::node* _this) : cfg::node(_this, "Miscellaneous") {}
