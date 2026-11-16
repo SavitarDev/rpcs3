@@ -26,6 +26,7 @@
 #include "Emu/Cell/lv2/sys_prx.h"
 #include "Emu/Cell/lv2/sys_overlay.h"
 #include "Emu/Cell/lv2/sys_spu.h"
+#include "Emu/Cell/lv1/lv1.h"
 #include "Emu/Cell/Modules/cellGame.h"
 #include "Emu/Cell/Modules/cellSysutil.h"
 
@@ -2548,6 +2549,9 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 		bool had_been_decrypted = false;
 
+		// Set when the executable is an operating system lv1 boots in place of the GameOS kernel
+		bool booting_guest_os = false;
+
 		// Check SELF header
 		if (elf_file.size() >= 4 && elf_file.read<u32>() == "SCE\0"_u32)
 		{
@@ -2735,7 +2739,19 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			const auto _main = ensure(g_fxo->init<main_ppu_module<lv2_obj>>());
 
-			if (ppu_load_exec(ppu_exec, false, m_path, DeserialManager()))
+			// The PlayStation 2 emulators are not processes: lv1 unloads the GameOS and boots them as the
+			// operating system of the partition, with no lv2 underneath to load modules or pass arguments.
+			const auto& self_info = g_ps3_process_info.self_info;
+			booting_guest_os = self_info.valid && lv1_is_guest_os(self_info.prog_id_hdr.program_authority_id, self_info.prog_id_hdr.program_type);
+
+			if (booting_guest_os)
+			{
+				if (!lv1_load_guest_os(ppu_exec, argv[0]))
+				{
+					ppu_exec.set_error(elf_error::header_type);
+				}
+			}
+			else if (ppu_load_exec(ppu_exec, false, m_path, DeserialManager()))
 			{
 				if (g_cfg.core.ppu_debug && had_been_decrypted)
 				{
@@ -2822,7 +2838,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			return game_boot_result::invalid_file_or_folder;
 		}
 
-		if (ppu_exec == elf_error::ok && !fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx"))
+		if (ppu_exec == elf_error::ok && !booting_guest_os && !fs::is_file(g_cfg_vfs.get_dev_flash() + "sys/external/liblv2.sprx"))
 		{
 			const auto& libs = g_cfg.core.libraries_control.get_set();
 
