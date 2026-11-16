@@ -24,6 +24,7 @@
 #include "Common.h"
 #include "SPURecompiler.h"
 #include "timers.hpp"
+#include "lv1/lv1.h"
 #include "lv2/sys_sync.h"
 #include "lv2/sys_prx.h"
 #include "lv2/sys_overlay.h"
@@ -182,6 +183,116 @@ extern void ppu_execute_syscall(ppu_thread& ppu, u64 code);
 static void ppu_break(ppu_thread&, ppu_opcode_t, be_t<u32>*, ppu_intrp_func*);
 
 extern void do_cell_atomic_128_store(u32 addr, const void* to_write, bool lock_rsx = true);
+
+// The island of an lv1 guest operating system's code compiled with LLVM (ppu_compile_supervisor_island)
+extern const std::string ppu_supervisor_island_name = "lv1 guest island";
+u32 g_ppu_island_begin = 0;
+u32 g_ppu_island_size = 0;
+u64* g_ppu_island_table = nullptr;
+std::vector<u32> g_ppu_island_left_out; // instructions of the island's range it leaves to the interpreter
+// The emulator address of each 4 KB effective page of the first 16 GB, for the island (ppu_island_ready)
+static constexpr u64 ppu_island_bad_page = 0xf000'0000'0000'0000ull;
+static std::vector<u64> s_ppu_island_pages;
+u64* g_ppu_island_pages = nullptr;
+
+static bool ppu_island_ready(ppu_thread& ppu);
+
+#if defined(ARCH_X64)
+// ppu_gateway, entering a given island function instead of the exec table's (args[1]), with no relocation base
+const auto ppu_island_gateway = build_function_asm<void(*)(ppu_thread*, u64)>("ppu_island_gateway", [](native_asm& c, auto& args)
+{
+	using namespace asmjit;
+
+	// The function, before args[1]'s register is used for something else
+	c.mov(x86::rax, args[1]);
+
+#ifdef _WIN32
+	c.push(x86::r15);
+	c.push(x86::r14);
+	c.push(x86::r13);
+	c.push(x86::r12);
+	c.push(x86::rsi);
+	c.push(x86::rdi);
+	c.push(x86::rbp);
+	c.push(x86::rbx);
+	c.sub(x86::rsp, 0xc8);
+	c.movaps(x86::oword_ptr(x86::rsp, 0xb0), x86::xmm15);
+	c.movaps(x86::oword_ptr(x86::rsp, 0xa0), x86::xmm14);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x90), x86::xmm13);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x80), x86::xmm12);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x70), x86::xmm11);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x60), x86::xmm10);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x50), x86::xmm9);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x40), x86::xmm8);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x30), x86::xmm7);
+	c.movaps(x86::oword_ptr(x86::rsp, 0x20), x86::xmm6);
+#else
+	c.push(x86::rbp);
+	c.push(x86::r15);
+	c.push(x86::r14);
+	c.push(x86::r13);
+	c.push(x86::r12);
+	c.push(x86::rbx);
+	c.push(x86::rax);
+#endif
+
+	c.mov(x86::qword_ptr(args[0], ::offset32(&ppu_thread::hv_ctx, &rpcs3::hypervisor_context_t::regs)), x86::rsp);
+
+	c.movabs(x86::r13, reinterpret_cast<u64>(&vm::g_exec_addr));
+	c.mov(x86::r13, x86::qword_ptr(x86::r13));
+	c.mov(x86::rbp, args[0]);
+	c.xor_(x86::r12d, x86::r12d);
+	c.movabs(x86::rbx, reinterpret_cast<u64>(&vm::g_base_addr));
+	c.mov(x86::rbx, x86::qword_ptr(x86::rbx));
+	c.mov(x86::r14, x86::qword_ptr(x86::rbp, ::offset32(&ppu_thread::gpr, 0)));
+	c.mov(x86::rsi, x86::qword_ptr(x86::rbp, ::offset32(&ppu_thread::gpr, 1)));
+	c.mov(x86::rdi, x86::qword_ptr(x86::rbp, ::offset32(&ppu_thread::gpr, 2)));
+
+	if (utils::has_avx())
+	{
+		c.vzeroupper();
+	}
+
+	c.call(x86::rax);
+
+	if (utils::has_avx())
+	{
+		c.vzeroupper();
+	}
+
+#ifdef _WIN32
+	c.movaps(x86::xmm6, x86::oword_ptr(x86::rsp, 0x20));
+	c.movaps(x86::xmm7, x86::oword_ptr(x86::rsp, 0x30));
+	c.movaps(x86::xmm8, x86::oword_ptr(x86::rsp, 0x40));
+	c.movaps(x86::xmm9, x86::oword_ptr(x86::rsp, 0x50));
+	c.movaps(x86::xmm10, x86::oword_ptr(x86::rsp, 0x60));
+	c.movaps(x86::xmm11, x86::oword_ptr(x86::rsp, 0x70));
+	c.movaps(x86::xmm12, x86::oword_ptr(x86::rsp, 0x80));
+	c.movaps(x86::xmm13, x86::oword_ptr(x86::rsp, 0x90));
+	c.movaps(x86::xmm14, x86::oword_ptr(x86::rsp, 0xa0));
+	c.movaps(x86::xmm15, x86::oword_ptr(x86::rsp, 0xb0));
+	c.add(x86::rsp, 0xc8);
+	c.pop(x86::rbx);
+	c.pop(x86::rbp);
+	c.pop(x86::rdi);
+	c.pop(x86::rsi);
+	c.pop(x86::r12);
+	c.pop(x86::r13);
+	c.pop(x86::r14);
+	c.pop(x86::r15);
+#else
+	c.add(x86::rsp, +8);
+	c.pop(x86::rbx);
+	c.pop(x86::r12);
+	c.pop(x86::r13);
+	c.pop(x86::r14);
+	c.pop(x86::r15);
+	c.pop(x86::rbp);
+#endif
+
+	c.ret();
+});
+#endif
 
 const auto ppu_gateway = build_function_asm<void(*)(ppu_thread*)>("ppu_gateway", [](native_asm& c, auto& args)
 {
@@ -1712,7 +1823,9 @@ std::vector<std::pair<u32, u32>> ppu_thread::dump_callstack_list() const
 	{
 		auto is_invalid = [](u64 addr)
 		{
-			if (addr > u32{umax} || addr % 4 || !vm::check_addr(static_cast<u32>(addr), vm::page_executable))
+			// Addresses up to 4 end the chain even where they are executable, as in a guest operating
+			// system whose interrupt vectors live at address 0: the first frame saves a zero return address
+			if (addr > u32{umax} || addr % 4 || addr <= 4 || !vm::check_addr(static_cast<u32>(addr), vm::page_executable))
 			{
 				return true;
 			}
@@ -2783,6 +2896,214 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 	state.wait(old);
 }
 
+void ppu_supervisor_interrupt(ppu_thread& ppu, u32 vector, u64 return_addr)
+{
+	auto& sv = *ppu.supervisor;
+
+	// Book III v2.02 5.4: bits 33:36 and 42:47 of SRR1 carry interrupt-specific information, which is
+	// zero for External, Decrementer and System Call interrupts; the other bits are a copy of the MSR.
+	sv.srr0 = return_addr;
+	sv.srr1 = sv.msr & ~ppu_msr::srr1_cause_bits;
+
+	if (vector == 0x500)
+	{
+		// A guest's External interrupts are lv1's virtual ones, which lv1 delivers itself on its way back to
+		// the partition (lv1 4.93 0x1870 after an interrupt of its own, 0x18e0 at the end of a hypervisor
+		// call): SRR0 and SRR1 as the hardware would set them, and an MSR that keeps bits 0:47 of SRR1 with
+		// SF set, entering at the vector lv1 gives every partition thread (0x500, 0x2c3dc8). Unlike the
+		// architected interrupt this keeps VEC and clears ME.
+		sv.msr = (sv.srr1 & ~0xffffull) | ppu_msr::sf;
+	}
+	else
+	{
+		// Figure 35: IR, DR, FE0, FE1, EE, RI, BE, FP, PMM, PR and SE are cleared and SF is set; ME and HV
+		// are not altered for these interrupts (HV is 0 for a guest), and LE is taken from ILE, which is 0
+		// on this big-endian machine. VEC is cleared as the Vector/SIMD PEM (Table 5-1) specifies.
+		sv.msr = ppu_msr::sf | (sv.msr & (ppu_msr::hv | ppu_msr::me));
+	}
+
+	ppu.cia = vector;
+}
+
+u32 ppu_supervisor_translate(ppu_thread& ppu, u64 ea, u32 size, bool store, bool fetch)
+{
+	auto& sv = *ppu.supervisor;
+
+	// In 32-bit mode the high 32 bits of an effective address are ignored (Book I 1.10.3)
+	if (!(sv.msr & ppu_msr::sf))
+	{
+		ea &= 0xffffffff;
+	}
+
+	if (!(sv.msr & (fetch ? ppu_msr::ir : ppu_msr::dr)))
+	{
+		// Real mode: the address is a logical partition address, and the partition's real mode area is its
+		// memory from address 0 (where lv1 enters the image). The real mode limit lv1 sets has not been
+		// determined; an access past that memory stops.
+		if (ea + size > lv1_guest_region0_size)
+		{
+			fmt::throw_exception("Real mode access to 0x%llx (0x%x bytes) outside the partition's memory from address 0", ea, size);
+		}
+
+		return static_cast<u32>(ea);
+	}
+
+	if (sv.translations_generation != lv1_htab_generation())
+	{
+		sv.flush_translations();
+		sv.translations_generation = lv1_htab_generation();
+	}
+
+	// The model's direct-mapped cache: a memory page translated already, accessed within the page
+	const u64 tlb_index = (ea >> 12) % ppu_supervisor_state::tlb_size;
+
+	if (sv.tlb_tag[tlb_index] == (ea >> 12) + 1 && (ea & 0xfff) + size <= 0x1000 && (!store || sv.tlb_page[tlb_index] & 1) && (!fetch || sv.tlb_page[tlb_index] & 2))
+	{
+		return (sv.tlb_page[tlb_index] & ~0xfffu) | static_cast<u32>(ea & 0xfff);
+	}
+
+	// A cached translation holds the emulator address of the page, with bit 0 set if stores may use it
+	u32 page;
+
+	if (const auto found = sv.translations.find(ea >> 12); found != sv.translations.end() && (!store || found->second & 1))
+	{
+		page = found->second & ~0xfffu;
+	}
+	else
+	{
+		// Book III v2.02 4.4.3: the SLB entry whose ESID matches; none is a Data or Instruction Segment interrupt
+		const u64 esid = ea >> 28;
+		const ppu_supervisor_state::slb_entry* entry = nullptr;
+
+		for (const auto& e : sv.slb)
+		{
+			if ((e.esid_data & 0x8000000) && (e.esid_data >> 28) == esid)
+			{
+				entry = &e;
+				break;
+			}
+		}
+
+		if (!entry)
+		{
+			throw ppu_storage_interrupt{fetch ? 0x480u : 0x380u, fetch ? 0 : ea};
+		}
+
+		// VSID data: VSID in bits 0:51, Ks 52, Kp 53, N 54, L 55, C 56, LP 58:59 (Cell BE Handbook v1.1 4.2.4)
+		const u64 vsid_data = entry->vsid_data;
+		const auto translation = lv1_htab_lookup(vsid_data >> 12, ea & 0xfffffff, (vsid_data >> 8) & 1, (vsid_data >> 4) & 3);
+
+		if (!translation)
+		{
+			// 4.5.2: no matching entry is a Data Storage interrupt with DSISR bit 1 (and bit 6 for a store), or
+			// an Instruction Storage interrupt with SRR1 bit 33
+			throw ppu_storage_interrupt{fetch ? 0x400u : 0x300u, fetch ? 0 : ea, fetch ? 0 : (0x40000000ull | (store ? 0x2000000ull : 0)), fetch ? 0x40000000ull : 0};
+		}
+
+		// 4.6: storage protection by the PP bits of the entry and the segment's key (Ks in privileged state);
+		// with key 1, PP 00 allows nothing, 01 and 11 reading, 10 both, and with key 0 only PP 11 is read-only.
+		// An instruction fetch from a page with N or G set is also a protection violation.
+		const u64 pp = translation->hpte_r & 3;
+		const bool key = (vsid_data >> ((sv.msr & ppu_msr::pr) ? 10 : 11)) & 1;
+		const bool readable = !(key && pp == 0);
+		const bool writable = key ? pp == 2 : pp != 3;
+
+		if (!readable || (store && !writable) || (fetch && ((vsid_data >> 9) & 1 || translation->hpte_r & 0x8 || translation->hpte_r & 0x4)))
+		{
+			throw ppu_storage_interrupt{fetch ? 0x400u : 0x300u, fetch ? 0 : ea, fetch ? 0 : (0x8000000ull | (store ? 0x2000000ull : 0)), fetch ? 0x8000000ull : 0};
+		}
+
+		const u64 lpar = translation->lpar_addr & ~0xfffull;
+		const auto memory = lpar + 0x1000 > lv1_guest_region0_size ? lv1_memory_address(lpar) : std::nullopt;
+
+		if (memory)
+		{
+			// Memory outside the partition's memory from address 0 (a logical SPE's local store)
+			page = *memory;
+			sv.translations[ea >> 12] = page | (writable ? 1 : 0);
+		}
+		else if (lpar + 0x1000 > lv1_guest_region0_size)
+		{
+			// A device window: the access goes through the scratch page, at the same offset in the page
+			if ((ea & 0xfff) + size > 0x1000 || fetch)
+			{
+				fmt::throw_exception("Access to device registers at effective address 0x%llx (0x%x bytes%s) is not implemented", ea, size, fetch ? ", fetch" : "");
+			}
+
+			const u32 addr = sv.mmio_scratch | static_cast<u32>(ea & 0xfff);
+
+			if (store)
+			{
+				sv.mmio_stores.push_back({translation->lpar_addr, addr, size});
+			}
+			else
+			{
+				lv1_device_access(translation->lpar_addr, vm::_ptr<u8>(addr), size, false);
+			}
+
+			return addr;
+		}
+		else
+		{
+			page = static_cast<u32>(lpar);
+			sv.translations[ea >> 12] = page | (writable ? 1 : 0);
+		}
+	}
+
+	const u32 addr = page | static_cast<u32>(ea & 0xfff);
+
+	// An access across a page boundary is translated on both pages; the model needs them to follow each other
+	if ((ea & 0xfff) + size > 0x1000)
+	{
+		if (ppu_supervisor_translate(ppu, (ea | 0xfff) + 1, 1, store, fetch) != page + 0x1000)
+		{
+			fmt::throw_exception("An access across pages that do not follow each other (0x%llx, 0x%x bytes) is not implemented", ea, size);
+		}
+	}
+
+	// The interpreter executes code at the address it was fetched from, which has to be the effective one
+	if (fetch && addr != ea)
+	{
+		fmt::throw_exception("Instruction fetch from effective address 0x%llx, translated to 0x%x, is not implemented", ea, addr);
+	}
+
+	// Into the direct-mapped cache, with what the map holds for the page (memory pages only reach here)
+	// (bit 1: an instruction fetch from the page has passed its checks)
+	if (const auto found = sv.translations.find(ea >> 12); found != sv.translations.end())
+	{
+		const bool same_page = sv.tlb_tag[tlb_index] == (ea >> 12) + 1;
+		sv.tlb_tag[tlb_index] = (ea >> 12) + 1;
+		sv.tlb_page[tlb_index] = found->second | (fetch || (same_page && sv.tlb_page[tlb_index] & 2) ? 2 : 0);
+	}
+
+	return addr;
+}
+
+bool ppu_supervisor_check_interrupts(ppu_thread& ppu, u64 next_addr)
+{
+	auto& sv = *ppu.supervisor;
+
+	if (!(sv.msr & ppu_msr::ee))
+	{
+		return false;
+	}
+
+	// External and Decrementer exceptions have equal priority (Book III 5.8); either may be taken first
+	if (sv.external_pending)
+	{
+		ppu_supervisor_interrupt(ppu, 0x500, next_addr);
+		return true;
+	}
+
+	if (sv.dec_exception(lv1_timebase()))
+	{
+		ppu_supervisor_interrupt(ppu, 0x900, next_addr);
+		return true;
+	}
+
+	return false;
+}
+
 void ppu_thread::exec_task()
 {
 #ifdef __APPLE__
@@ -2814,11 +3135,84 @@ void ppu_thread::exec_task()
 	const auto cache = vm::g_exec_addr;
 	const auto mem_ = vm::g_base_addr;
 
+	// Instructions run since the Decrementer was last looked at (see below)
+	u32 dec_countdown = 0;
+
 	while (true)
 	{
 		if (test_stopped()) [[unlikely]]
 		{
 			return;
+		}
+
+		// A guest operating system takes its External and Decrementer interrupts between instructions, with
+		// cia being the next one to execute. It runs one instruction at a time, so that an instruction whose
+		// address translation fails can be restarted: the storage interrupt saves its address in SRR0.
+		// APPROXIMATION: the External condition is looked at before every instruction, the Decrementer (a
+		// timebase read, costlier than most instructions) every 256: at most 256 instructions late, some tens of
+		// nanoseconds on the console.
+		if (supervisor) [[unlikely]]
+		{
+			if (supervisor->external_pending || !dec_countdown--)
+			{
+				dec_countdown = 255;
+				ppu_supervisor_check_interrupts(*this, cia);
+			}
+
+#if defined(LLVM_AVAILABLE) && defined(ARCH_X64)
+			// The compiled island (ppu_compile_supervisor_island): it comes back here at its first instruction
+			// it does not have, or at an entry while the thread's state needs a look
+			if (cia - g_ppu_island_begin < g_ppu_island_size && g_ppu_island_table)
+			{
+				if (const u64 fn = g_ppu_island_table[(cia - g_ppu_island_begin) / 4]; fn && !state && ppu_island_ready(*this))
+				{
+					ppu_island_gateway(this, fn);
+					continue;
+				}
+			}
+#endif
+
+			try
+			{
+				ppu_supervisor_translate(*this, cia, 4, false, true);
+
+				if (cia == supervisor->print_addr) [[unlikely]]
+				{
+					lv1_guest_print(*this);
+				}
+
+				const auto op = reinterpret_cast<be_t<u32>*>(mem_ + u64{cia});
+				const auto fn = reinterpret_cast<ppu_intrp_func*>(cache + u64{cia} * 2);
+				fn->fn(*this, {*op}, op, &ppu_ret);
+
+				// The stores the instruction made to device registers reach the devices now
+				for (const auto& st : supervisor->mmio_stores)
+				{
+					lv1_device_access(st.lpar_addr, vm::_ptr<u8>(st.addr), st.size, true);
+				}
+
+				supervisor->mmio_stores.clear();
+			}
+			catch (const ppu_storage_interrupt& interrupt)
+			{
+				auto& sv = *supervisor;
+				sv.mmio_stores.clear();
+
+				if (interrupt.vector == 0x300 || interrupt.vector == 0x380)
+				{
+					sv.dar = interrupt.dar;
+				}
+
+				if (interrupt.vector == 0x300)
+				{
+					sv.dsisr = interrupt.dsisr;
+				}
+
+				ppu_supervisor_interrupt(*this, interrupt.vector, cia);
+				sv.srr1 |= interrupt.srr1_cause;
+			}
+
+			continue;
 		}
 
 		gv_zeroupper();
@@ -3267,7 +3661,9 @@ void ppu_thread::fast_call(u32 addr, u64 rtoc, bool is_thread_entry)
 	interrupt_thread_executing = true;
 	cia = addr;
 	gpr[2] = rtoc;
-	lr = g_fxo->get<ppu_function_manager>().func_addr(1, true); // HLE stop address
+
+	// HLE stop address (a guest operating system has no HLE functions, and its entry is never returned from)
+	lr = supervisor ? 0 : g_fxo->get<ppu_function_manager>().func_addr(1, true);
 	current_function = nullptr;
 
 	if (std::exchange(loaded_from_savestate, false))
@@ -3322,7 +3718,7 @@ void ppu_thread::fast_call(u32 addr, u64 rtoc, bool is_thread_entry)
 			gpr[2] = old_rtoc;
 			lr = old_lr;
 		}
-		else if (state & cpu_flag::ret && cia == g_fxo->get<ppu_function_manager>().func_addr(1, true) + 4 && is_thread_entry)
+		else if (state & cpu_flag::ret && !supervisor && cia == g_fxo->get<ppu_function_manager>().func_addr(1, true) + 4 && is_thread_entry)
 		{
 			std::string ret;
 			dump_all(ret);
@@ -6259,6 +6655,285 @@ bool ppu_initialize(const ppu_module<lv2_obj>& info, bool check_only, u64 file_s
 #endif
 }
 
+// Compile [begin, end) of an lv1 guest operating system's code with LLVM, as an island the supervisor interpreter
+// enters (exec_task). The translator makes a function of every branch target and of every instruction after a
+// branch, since it turns each branch into a call; the island reaches its own functions directly or through
+// g_ppu_island_table, and goes back to the interpreter for anything else (PPUTranslator::IslandDispatch). Only
+// code without privileged instructions, reservations or device accesses can be an island.
+bool ppu_compile_supervisor_island(u32 begin, u32 end)
+{
+#if defined(LLVM_AVAILABLE) && defined(ARCH_X64)
+	using namespace llvm;
+
+	static std::shared_ptr<jit_compiler> s_jit;
+	static std::vector<u64> s_table;
+
+	std::set<u32> leaders{begin};
+	std::set<u32> left_out_addrs;
+
+	for (u32 addr = begin; addr < end; addr += 4)
+	{
+		const ppu_opcode_t op{vm::read32(addr)};
+		const auto itype = g_ppu_itype.decode(op.opcode);
+		const std::string_view name = g_ppu_iname.decode(op.opcode);
+
+		switch (itype)
+		{
+		case ppu_itype::B:
+		case ppu_itype::BC:
+		{
+			const u32 target = (op.aa ? 0 : addr) + (itype == ppu_itype::B ? +op.bt24 : +op.bt14);
+
+			if (target >= begin && target < end)
+			{
+				leaders.emplace(target);
+			}
+
+			leaders.emplace(addr + 4);
+			break;
+		}
+		case ppu_itype::BCLR:
+		case ppu_itype::BCCTR:
+		{
+			leaders.emplace(addr + 4);
+			break;
+		}
+		case ppu_itype::MFSPR:
+		case ppu_itype::MTSPR:
+		{
+			// XER, LR, CTR, VRSAVE and the timebase only: the others are the supervisor's
+			const u32 spr = (op.spr >> 5) | ((op.spr & 0x1f) << 5);
+
+			if (spr != 1 && spr != 8 && spr != 9 && spr != 256 && spr != 268 && spr != 269)
+			{
+				ppu_log.error("Island 0x%x..0x%x: %s of SPR %u at 0x%x", begin, end, name, spr, addr);
+				return false;
+			}
+
+			break;
+		}
+		default:
+		{
+			static constexpr std::string_view refused[] =
+			{
+				"SC", "TD", "TDI", "TW", "TWI", "MFMSR", "MTMSR", "MTMSRD", "RFID",
+				"SLBMTE", "SLBIE", "SLBIA", "SLBMFEE", "SLBMFEV", "TLBIE", "TLBIEL", "MFTB", "ECIWX", "ECOWX",
+			};
+
+			// Their helpers take emulator addresses the island does not make, and words that are no instruction
+			// (data or padding inside the range) raise their program interrupt there: the interpreter runs these
+			static constexpr std::string_view left_out[] = { "UNK", "LWARX", "LDARX", "STWCX", "STDCX", "DCBZ" };
+
+			if (std::ranges::contains(refused, name))
+			{
+				ppu_log.error("Island 0x%x..0x%x: %s at 0x%x cannot be compiled", begin, end, name, addr);
+				return false;
+			}
+
+			if (std::ranges::contains(left_out, name))
+			{
+				left_out_addrs.emplace(addr);
+				leaders.emplace(addr);
+				leaders.emplace(addr + 4);
+			}
+
+			break;
+		}
+		}
+	}
+
+	leaders.erase(end);
+
+	g_ppu_island_begin = begin;
+	g_ppu_island_size = end - begin;
+	s_table.assign((end - begin) / 4, 0);
+	g_ppu_island_table = s_table.data();
+
+	// No page is known before the island first runs (ppu_island_ready): an access faults rather than reaching
+	// some other memory
+	s_ppu_island_pages.assign(1u << 22, ppu_island_bad_page);
+	g_ppu_island_pages = s_ppu_island_pages.data();
+
+	ppu_module<lv2_obj> island;
+	island.name = ppu_supervisor_island_name;
+	island.segs.push_back(ppu_segment{begin, end - begin, 1, 0x5, end - begin, vm::base(begin)});
+	island.addr_to_seg_index.emplace(begin, 0);
+
+	g_ppu_island_left_out.assign(left_out_addrs.begin(), left_out_addrs.end());
+
+	for (auto it = leaders.begin(); it != leaders.end(); it++)
+	{
+		const u32 next = std::next(it) == leaders.end() ? end : *std::next(it);
+
+		if (!left_out_addrs.contains(*it))
+		{
+			island.funcs.push_back(ppu_function{.addr = *it, .size = next - *it});
+		}
+	}
+
+	static const std::unordered_map<std::string, u64> s_island_link
+	{
+		{ "__trap", reinterpret_cast<u64>(&ppu_trap) },
+		{ "__error", reinterpret_cast<u64>(&ppu_error) },
+		{ "__check", reinterpret_cast<u64>(&ppu_check) },
+		{ "__trace", reinterpret_cast<u64>(&ppu_trace) },
+		{ "__get_tb", reinterpret_cast<u64>(get_timebased_time) },
+		{ "__escape", reinterpret_cast<u64>(+ppu_escape) },
+		{ "__vrefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrefp>) },
+		{ "__vrsqrtefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vrsqrtefp>) },
+		{ "__vexptefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vexptefp>) },
+		{ "__vlogefp", reinterpret_cast<u64>(&ppu_vec_estimate<ppu_vlogefp>) },
+	};
+
+	s_jit = std::make_shared<jit_compiler>(s_island_link, g_cfg.core.llvm_cpu.to_string(), 0);
+
+	auto _module = std::make_unique<Module>("lv1_guest_island", s_jit->get_context());
+	_module->setTargetTriple(Triple(jit_compiler::triple1()));
+	_module->setDataLayout(s_jit->get_engine().getTargetMachine()->createDataLayout());
+
+	{
+		PPUTranslator translator(s_jit->get_context(), _module.get(), island, s_jit->get_engine());
+
+		const auto _func = FunctionType::get(translator.get_type<void>(), {
+			translator.get_type<u8*>(), translator.get_type<u8*>(), translator.get_type<u64>(), translator.get_type<u8*>(),
+			translator.get_type<u64>(), translator.get_type<u64>(), translator.get_type<u64>(),
+			}, false);
+
+		for (const auto& func : island.funcs)
+		{
+			const auto f = cast<Function>(_module->getOrInsertFunction(fmt::format("__0x%x", func.addr), _func).getCallee());
+			f->setCallingConv(CallingConv::GHC);
+			f->addParamAttr(1, llvm::Attribute::NoAlias);
+			f->addFnAttr(Attribute::NoUnwind);
+		}
+
+		for (const auto& func : island.funcs)
+		{
+			if (!translator.Translate(func))
+			{
+				ppu_log.error("Island 0x%x..0x%x: the function at 0x%x was not translated", begin, end, func.addr);
+				return false;
+			}
+		}
+
+		std::string result;
+		raw_string_ostream out(result);
+
+		if (verifyModule(*_module, &out))
+		{
+			out.flush();
+			ppu_log.error("Island 0x%x..0x%x: verification failed:\n%s", begin, end, result);
+			return false;
+		}
+	}
+
+	s_jit->add(std::move(_module));
+	s_jit->fin();
+
+	for (const auto& func : island.funcs)
+	{
+		s_table[(func.addr - begin) / 4] = s_jit->get(fmt::format("__0x%x", func.addr));
+	}
+
+	ppu_log.success("Island 0x%x..0x%x compiled: %u functions", begin, end, island.funcs.size());
+	return true;
+#else
+	return false;
+#endif
+}
+
+// Whether ppu's translation lets the island run (lv1 guest), with g_ppu_island_pages made for it: the emulator
+// address of each memory page of the segments the thread's SLB has, from the hash table, remade for a segment
+// whose SLB entry changed and for all after the hash table changed. Pages that are no memory (unmapped, device
+// windows) fault: the island reaches no device, and an access to unmapped memory is the guest's error.
+static bool ppu_island_ready(ppu_thread& ppu)
+{
+	auto& sv = *ppu.supervisor;
+
+	if ((sv.msr & (ppu_msr::ir | ppu_msr::dr)) != (ppu_msr::ir | ppu_msr::dr))
+	{
+		return false;
+	}
+
+	static thread_local u64 s_generation = umax;
+	static thread_local u64 s_flushes = umax;
+	static thread_local std::array<u64, 64> s_segment_vsid{};
+
+	if (s_generation == lv1_htab_generation() && s_flushes == sv.flushes)
+	{
+		return true;
+	}
+
+	if (s_generation != lv1_htab_generation())
+	{
+		s_segment_vsid.fill(umax);
+		s_generation = lv1_htab_generation();
+	}
+
+	s_flushes = sv.flushes;
+
+	for (u64 esid = 0; esid < 64; esid++)
+	{
+		const ppu_supervisor_state::slb_entry* entry = nullptr;
+
+		for (const auto& e : sv.slb)
+		{
+			if ((e.esid_data & 0x8000000) && (e.esid_data >> 28) == esid)
+			{
+				entry = &e;
+				break;
+			}
+		}
+
+		const u64 vsid_data = entry ? entry->vsid_data : ~u64{1};
+
+		if (s_segment_vsid[esid] == vsid_data)
+		{
+			continue;
+		}
+
+		s_segment_vsid[esid] = vsid_data;
+		u64* const pages = g_ppu_island_pages + (esid << 16);
+		u32 mapped = 0;
+
+		for (u64 offset = 0; offset < 0x10000000; offset += 0x1000)
+		{
+			pages[offset >> 12] = ppu_island_bad_page;
+
+			if (!entry)
+			{
+				continue;
+			}
+
+			const auto t = lv1_htab_lookup(entry->vsid_data >> 12, offset, (entry->vsid_data >> 8) & 1, (entry->vsid_data >> 4) & 3);
+
+			if (!t)
+			{
+				continue;
+			}
+
+			const u64 lpar = t->lpar_addr & ~0xfffull;
+
+			if (lpar + 0x1000 <= lv1_guest_region0_size)
+			{
+				pages[offset >> 12] = lpar;
+				mapped++;
+			}
+			else if (const auto memory = lv1_memory_address(lpar))
+			{
+				pages[offset >> 12] = *memory;
+				mapped++;
+			}
+		}
+
+		if (mapped)
+		{
+			ppu_log.notice("Island: segment 0x%llx has %u memory pages", esid << 28, mapped);
+		}
+	}
+
+	return true;
+}
 static void ppu_initialize2(jit_compiler& jit, const ppu_module<lv2_obj>& module_part, const std::string& cache_path, const std::string& obj_name)
 {
 #ifdef LLVM_AVAILABLE

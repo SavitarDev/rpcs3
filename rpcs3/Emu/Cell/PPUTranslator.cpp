@@ -28,6 +28,15 @@ const ppu_decoder<PPUTranslator> s_ppu_decoder;
 extern const ppu_decoder<ppu_itype> g_ppu_itype;
 extern const ppu_decoder<ppu_iname> g_ppu_iname;
 
+// The island of an lv1 guest's code compiled by ppu_compile_supervisor_island (PPUThread.cpp): its name, range,
+// function table and the emulator address each 4 GB of effective addresses starts at
+extern const std::string ppu_supervisor_island_name;
+extern u32 g_ppu_island_begin;
+extern u32 g_ppu_island_size;
+extern u64* g_ppu_island_table;
+extern std::vector<u32> g_ppu_island_left_out;
+extern u64* g_ppu_island_pages;
+
 PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_module<lv2_obj>& info, ExecutionEngine& engine)
 	: cpu_translator(_module, false)
 	, m_info(info)
@@ -168,6 +177,62 @@ PPUTranslator::PPUTranslator(LLVMContext& context, Module* _module, const ppu_mo
 
 	const auto nan_v = v128::from32p(0x7FC00000u);
 	nan_vec4 = make_const_vector(nan_v, get_type<f32[4]>());
+
+	m_island = info.name == ppu_supervisor_island_name;
+}
+
+void PPUTranslator::IslandStoreState(Value* cia)
+{
+	FlushRegisters();
+
+	const auto r0 = GetGpr(0);
+	const auto r1 = GetGpr(1);
+	const auto r2 = GetGpr(2);
+
+	m_ir->CreateStore(Trunc(cia, GetType<u32>()), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+	m_ir->CreateStore(r0, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_gpr[0] - m_locals)));
+	m_ir->CreateStore(r1, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_gpr[1] - m_locals)));
+	m_ir->CreateStore(r2, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_gpr[2] - m_locals)));
+}
+
+void PPUTranslator::IslandDispatch(Value* target)
+{
+	target = ZExt(target, GetType<u64>());
+
+	FlushRegisters();
+
+	// Everything the two paths need, computed before they part
+	const auto r0 = GetGpr(0);
+	const auto r1 = GetGpr(1);
+	const auto r2 = GetGpr(2);
+	const auto offset = m_ir->CreateSub(target, m_ir->getInt64(g_ppu_island_begin));
+
+	const auto lookup = BasicBlock::Create(m_context, "__island_lookup", m_function);
+	const auto call = BasicBlock::Create(m_context, "__island_call", m_function);
+	const auto leave = BasicBlock::Create(m_context, "__island_leave", m_function);
+
+	m_ir->CreateCondBr(m_ir->CreateICmpULT(offset, m_ir->getInt64(g_ppu_island_size)), lookup, leave);
+
+	// A function of the island: tail call it
+	m_ir->SetInsertPoint(lookup);
+	const auto table = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(g_ppu_island_table)), get_type<u8*>());
+	const auto entry = m_ir->CreateLoad(get_type<u64>(), m_ir->CreatePtrAdd(table, m_ir->CreateShl(m_ir->CreateLShr(offset, 2), 3)));
+	m_ir->CreateCondBr(m_ir->CreateIsNull(entry), leave, call);
+
+	m_ir->SetInsertPoint(call);
+	const auto callee = FunctionCallee(m_function->getFunctionType(), m_ir->CreateIntToPtr(entry, get_type<u8*>()));
+	const auto c = m_ir->CreateCall(callee, {m_exec, m_thread, m_seg0, m_base, r0, r1, r2});
+	c->setTailCallKind(llvm::CallInst::TCK_Tail);
+	c->setCallingConv(CallingConv::GHC);
+	m_ir->CreateRetVoid();
+
+	// Anything else: back to the interpreter, at the target
+	m_ir->SetInsertPoint(leave);
+	m_ir->CreateStore(Trunc(target, GetType<u32>()), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+	m_ir->CreateStore(r0, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_gpr[0] - m_locals)));
+	m_ir->CreateStore(r1, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_gpr[1] - m_locals)));
+	m_ir->CreateStore(r2, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_gpr[2] - m_locals)));
+	m_ir->CreateRetVoid();
 }
 
 PPUTranslator::~PPUTranslator()
@@ -252,12 +317,21 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 
 		m_ir->SetInsertPoint(vcheck);
 
-		// Raise wait flag as soon as possible
-		m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Or, ptr, m_ir->getInt32((+cpu_flag::wait).operator u32()), llvm::MaybeAlign{4}, llvm::AtomicOrdering::AcquireRelease);
+		if (m_island)
+		{
+			// Island: back to the guest's interpreter, which deals with the thread's state, at this function
+			IslandStoreState(GetAddr());
+			m_ir->CreateRetVoid();
+		}
+		else
+		{
+			// Raise wait flag as soon as possible
+			m_ir->CreateAtomicRMW(llvm::AtomicRMWInst::Or, ptr, m_ir->getInt32((+cpu_flag::wait).operator u32()), llvm::MaybeAlign{4}, llvm::AtomicOrdering::AcquireRelease);
 
-		// Create tail call to the check function
-		Call(GetType<void>(), "__check", m_thread, GetAddr())->setTailCall();
-		m_ir->CreateRetVoid();
+			// Create tail call to the check function
+			Call(GetType<void>(), "__check", m_thread, GetAddr())->setTailCall();
+			m_ir->CreateRetVoid();
+		}
 	}
 	else
 	{
@@ -295,8 +369,8 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 				m_rel = nullptr;
 			}
 
-			// Reset MMIO hint
-			m_may_be_mmio = true;
+			// Reset MMIO hint (an island reaches no device registers)
+			m_may_be_mmio = !m_island;
 
 			const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(m_addr + base)));
 
@@ -559,6 +633,14 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect)
 	FunctionCallee callee;
 
 	auto seg0 = m_seg0;
+
+	if (m_island && (indirect || target < g_ppu_island_begin || target - g_ppu_island_begin >= g_ppu_island_size || std::ranges::binary_search(g_ppu_island_left_out, static_cast<u32>(target))))
+	{
+		// Island: a direct branch within it calls the function there (every target is one); anything else
+		// goes through the island's table or back to the interpreter
+		IslandDispatch(indirect ? indirect : m_ir->getInt64(target));
+		return;
+	}
 
 	if (!indirect)
 	{
@@ -859,6 +941,18 @@ void PPUTranslator::UseCondition(MDNode* hint, Value* cond)
 
 llvm::Value* PPUTranslator::GetMemory(llvm::Value* addr)
 {
+	if (m_island)
+	{
+		// The guest's effective address in the emulator's memory, through a table of the emulator address of each
+		// 4 KB effective page (the first 16 GB), made from the guest's SLB and hash table before the island runs;
+		// a page that is no memory has a faulting address
+		addr = ZExt(addr, GetType<u64>());
+		const auto pages = m_ir->CreateIntToPtr(m_ir->getInt64(reinterpret_cast<u64>(g_ppu_island_pages)), get_type<u8*>());
+		const auto index = m_ir->CreateAnd(m_ir->CreateLShr(addr, 12), (1u << 22) - 1);
+		const auto page = m_ir->CreateLoad(get_type<u64>(), m_ir->CreatePtrAdd(pages, m_ir->CreateShl(index, 3)));
+		addr = m_ir->CreateAdd(page, m_ir->CreateAnd(addr, 0xfff));
+	}
+
 	return m_ir->CreatePtrAdd(m_base, addr);
 }
 

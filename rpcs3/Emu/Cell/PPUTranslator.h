@@ -75,6 +75,15 @@ class PPUTranslator final : public cpu_translator
 	llvm::Value* nan_vec4;
 	bool m_may_be_mmio = false;
 
+	// Translating the island of an lv1 guest operating system's code (ppu_compile_supervisor_island): no exec
+	// table, no device accesses, and effective addresses folded into the emulator's memory
+	bool m_island = false;
+
+	// Island: leave to target (indirect or outside the island), through the island's table when it has the
+	// function, else back to the guest's interpreter with cia and r0-r2 stored
+	void IslandDispatch(llvm::Value* target);
+	void IslandStoreState(llvm::Value* cia);
+
 #define DEF_VALUE(loc, glb, pos)\
 	llvm::Value*& loc = m_locals[pos];\
 	llvm::Value*& glb = m_globals[pos];
