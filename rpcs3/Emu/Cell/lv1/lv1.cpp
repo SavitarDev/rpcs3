@@ -25,7 +25,9 @@
 #include "Utilities/StrUtil.h"
 #include "util/asm.hpp"
 
+#include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <optional>
 #include <span>
@@ -284,7 +286,7 @@ namespace
 		u8 sysmgr_next_op = 0;
 		u8 sysmgr_next_os = 0;
 
-		// lv1's copy of the virtual UART interrupt bitmap (+0x38 of its interrupt object) and how many ports
+		// lv1's copy of the virtual UART interrupt bitmap (+0x38 of its virtual UART object) and how many ports
 		// have their bit set (+0x898)
 		std::array<u64, 4> vuart_irq_bits{};
 		u32 vuart_irq_count = 0;
@@ -304,10 +306,25 @@ namespace
 		// What the partition stored to the RSX registers it mapped (lv1_gpu_device_map), by register offset
 		std::map<u64, u32> gpu_registers;
 
+		// The video input's field parity the partition last read (bit 31 of 0x200294), and the one it had read when
+		// it last stored the capture's destination (0x200218): the field that destination is for
+		u32 video_in_read_parity = 0;
+		u32 video_in_dest_parity = 0;
+
 		// lv1_gpu_memory_allocate: the 16 memory objects (handle = slot ^ 0x5a5a5a5a) and the local memory
 		// bitmap in units of 1 MB
 		std::array<bool, 16> gpu_memory_slots{};
 		std::vector<bool> gpu_local_units;
+
+		// The first memory object's size and its tile slots (the fourth argument of lv1_gpu_memory_allocate, the
+		// bits at +64 of the object, 0x21236c)
+		u64 gpu_memory_size = 0;
+		u64 gpu_memory_tiles = 0;
+
+		// lv1_gpu_attribute 1: a value per head (+44 of the display object, 0x223b7c), and 3: the display
+		// object's byte at +82 (0x223770)
+		std::array<u32, 2> gpu_head_attribute{};
+		u8 gpu_display_flag = 0;
 
 		// Device DMA regions from lv1_allocate_device_dma_region, by bus id, device id and I/O address, and the
 		// partition memory lv1_map_device_dma_region put behind them
@@ -385,8 +402,15 @@ namespace
 
 		std::map<u64, io_segment> guest_io_segments;
 
-		// lv1_put_iopte: the logical partition page behind each I/O page the partition put
-		std::map<u64, u64> iopte;
+		// lv1_put_iopte: the logical partition page behind each I/O page the partition put, and the ioid of the
+		// entry (bits 53..63 of lv1's entry, which lv1_release_ioid looks for)
+		struct iopte_entry
+		{
+			u64 lpar_addr;
+			u64 ioid;
+		};
+
+		std::map<u64, iopte_entry> iopte;
 
 		// Values the partition wrote to the PS2 chip's configuration space, by offset
 		std::map<u64, u64> ps2_chip_config_writes;
@@ -418,12 +442,26 @@ namespace
 		lv1_bdvd bdvd;
 		std::mutex bdvd_mutex;
 
+		// The request each storage device (1 the flash, 2 the BD drive, 3 the disk) is running: lv1 starts it on
+		// the device within the call and the device ends it with an interrupt (lv1_storage_thread). run does the
+		// transfer and gives the request's status; storage_started counts the requests started on a device.
+		struct storage_command
+		{
+			u64 tag = 0;
+			std::function<u64()> run;
+		};
+
+		std::array<std::optional<storage_command>, 4> storage_running;
+		std::array<atomic_t<u32>, 4> storage_started{};
+
 		// Whether the partition has opened the RSX (lv1_gpu_open): lv1 keeps the id of the partition that owns
 		// the device at 0x35b4c4, 0xff while nobody does
 		bool gpu_opened = false;
 
-		// The ioids of I/O address space 0 in use (lv1_allocate_ioid)
+		// The ioids of I/O address space 0 in use (lv1_allocate_ioid), and the ones the partition holds (the
+		// owner at +48 of an ioid's object, which lv1_put_iopte checks)
 		std::set<u64> ioids = initial_ioids();
+		std::set<u64> guest_ioids;
 	};
 
 	// lv1 returns its status as a 32-bit value in the low word of r3, zero-extended (lv1 4.93 0xc44..0xc50,
@@ -879,15 +917,12 @@ namespace
 
 	// What lv1 does when a port's state changes (0x2f21f0..0x2f2394): the port's bit in the bitmap follows
 	// whether its status meets its interrupt mask. Port n is bit 63 - n % 64 of doubleword n / 64; lv1 keeps
-	// its own copy and stores the doubleword into the partition's bitmap, counts the ports whose bit is set,
-	// and raises the outlet when the count goes from 0 to 1.
+	// its own copy (+0x38 of the partition's virtual UART object) and stores the doubleword where +0x30 points,
+	// counts the ports whose bit is set (+0x898), and raises the outlet (+0x10) when the count goes from 0 to 1.
+	// It does so whether the interrupt is configured or not: without it +0x30 points into lv1's own object (+0x58,
+	// 0x2f1c48) and there is no outlet to raise (0x2f2394).
 	void vuart_update_interrupt(lv1_state& lv1s, u64 port)
 	{
-		if (lv1s.vuart_irq_outlet == umax)
-		{
-			return;
-		}
-
 		const auto& vp = lv1s.vuart_ports.at(port);
 
 		const bool on = (vuart_status(vp) & vp.interrupt_mask) != 0;
@@ -900,7 +935,11 @@ namespace
 		}
 
 		word = on ? word | bit : word & ~bit;
-		vm::write64(static_cast<u32>(lv1s.vuart_irq_bitmap + port / 64 * 8), word);
+
+		if (lv1s.vuart_irq_outlet != umax)
+		{
+			vm::write64(static_cast<u32>(lv1s.vuart_irq_bitmap + port / 64 * 8), word);
+		}
 
 		if (!on)
 		{
@@ -908,7 +947,7 @@ namespace
 			return;
 		}
 
-		if (++lv1s.vuart_irq_count == 1)
+		if (++lv1s.vuart_irq_count == 1 && lv1s.vuart_irq_outlet != umax)
 		{
 			raise_outlet(lv1s, lv1s.outlets.at(lv1s.vuart_irq_outlet));
 		}
@@ -1083,10 +1122,14 @@ namespace
 				// {2, A, B, 0, C (32 bits), D (64 bits)}. D is +0x60 of lparmgr's object for the partition (0x8001da40),
 				// which only the GameOS class sets (0x8001e464, its privileges); the other classes leave it at 0
 				// (0x8001e02c) and lparmgr computes a boot parameter into it only for "PS3_LPAR" (0x80019754), so D
-				// is 0 for the PS2 partition. A and B (0xc000d35d, 0xc000d35e) and C (the system controller's
-				// wake source, 0xc000d2d8, 0x800220b8) have not been determined, and ps2_emu does not read them:
-				// it keeps only byte 15, as a product code if it is 0x83 to 0x8e (0x1f7a0..0x1f7b0). They are
-				// sent as 0 (lv1.md, "Approximations").
+				// is 0 for the PS2 partition. A and B (0xc000d35d, 0xc000d35e) are only stored by 0x800206dc and
+				// start at 0: on a boot into the PS2 partition lparmgr's state machine sets them to 0 (0x80018f8c,
+				// 0x80018fc4 -> 0x800188d4) and boots the partition of kind 2 (0x8001e2c0) by the path that does not
+				// touch them (0x8001903c); the others are a failed boot (0x80018b50), no partition of that kind
+				// (0x8001901c) and the destruction of a partition (0x8001d69c). So A and B are 0. C is the system
+				// controller's wake source (0xc000d2d8, 0x800220b8), a value of the hardware that has not been
+				// determined; ps2_emu keeps only byte 15, as a product code if it is 0x83 to 0x8e
+				// (0x1f7a0..0x1f7b0). C is sent as 0 (lv1.md, "Approximations").
 				u8 reply[16]{op};
 				sysmgr_send(lv1s, 11, tag, reply);
 				return;
@@ -1223,7 +1266,9 @@ namespace
 			return;
 		}
 
-		// The commands followed: the packet size (+0x18) and whether it is allowed (+0x28)
+		// The command objects (avcmds.py): the packet size they take (+0x18) and whether they are allowed (+0x28).
+		// 0x80005ef8 always allows; 0x8000ce74 and 0x8000ce80 return the byte at 0xc000cecc, which 0x800073b8
+		// sets for PS3_LPAR and the PS2 partitions.
 		struct command
 		{
 			u32 size;
@@ -1234,14 +1279,23 @@ namespace
 
 		switch (cid)
 		{
+		case 0x00000001: cmd = {12, true}; break; // vtable 0x8003db68: 0x80013f64, 0x80005ef8
 		case 0x01000001: cmd = {8, true}; break; // vtable 0x8003d028: 0x80008dbc, 0x80005ef8
+		case 0x01000004: cmd = {20, true}; break; // vtable 0x8003d0b8: 0x80008dd8, 0x80005ef8
+		case 0x01000009: cmd = {8, true}; break; // vtable 0x8003d190: 0x80008df0, 0x8000ce80
+		case 0x0100000a: cmd = {8, true}; break; // vtable 0x8003d1d8: 0x80008df8, 0x8000ce74
 		case 0x02000001: cmd = {8, true}; break; // vtable 0x8003d2b0: 0x80008e08, 0x80005ef8
+		case 0x02000002: cmd = {68, true}; break; // vtable 0x8003d2f8: 0x80008e10, 0x80005ef8
 		case 0x02000003: cmd = {0, true}; break; // vtable 0x8003d340: 0x80005eec (any size), 0x80005ef8
+		case 0x02000004: cmd = {12, true}; break; // vtable 0x8003d388: 0x80008e18, 0x80005ef8
+		case 0x02000005: cmd = {12, true}; break; // vtable 0x8003d3d0: 0x80008e20, 0x80005ef8
+		case 0x02000007: cmd = {28, true}; break; // vtable 0x8003d460: 0x80008e30, 0x80005ef8
 		default:
 		{
-			// PROOF OF CONCEPT: the other commands (video and audio modes, mutes, the HDMI and AV multi back ends)
-			// go to the System Controller, which is not modelled. They are answered as done, which is what
-			// ps2_emu waits for; none of them returns data it uses to drive the PS2 side.
+			// PROOF OF CONCEPT: the other commands ps2_emu sends (0x4, 0x10002, 0x20002, 0x20003, 0x4000001) hand a
+			// request to the AV hardware (0x800163d0, 0x800171c8, 0x8001352c) and answer when it replies: their
+			// status (and 0x4's monitor information) is the hardware's, which is not modelled. They are answered
+			// as done without data.
 			lv1.warning("AV settings: command 0x%x (%s) is answered as done without being run", cid, fmt::buf_to_hexstring(packet.data(), packet.size()));
 			cmd = {0, true};
 			break;
@@ -1261,16 +1315,64 @@ namespace
 			return;
 		}
 
+		// Each command answers status 0xd when the answer buffer has 11 bytes or less left, which the model's never
+		// has; their other statuses follow.
 		switch (cid)
 		{
+		case 0x00000001:
+		{
+			// 0x80014030: ORs the word at +8 into 0xc000d050 and keeps the version; status 0, without data unless bit
+			// 31 of that word is set, when 4 bytes follow from 0x8001e9d0 (not followed)
+			if (read_from_ptr<be_t<u32>>(packet, 8) & 0x80000000)
+			{
+				fmt::throw_exception("AV settings: command 0x1 with bit 31 of its word set (0x8001e9d0) is not implemented");
+			}
+
+			avset_send(lv1s, cid, 0);
+			return;
+		}
 		case 0x01000001:
 		case 0x02000001:
 		{
 			// 0x8000b508 and 0x8000bce4: tell an lparmgr object (0x01000001: its AV manager, 0x8002642c with 0xd on
-			// [0xc000d4c8]; 0x02000001: 0x80005a38 on [0xc000d518]) and answer status 0 without data, 0xd when the
-			// answer buffer has 11 bytes or less left, which the model's never has. What those objects do with it
-			// has not been followed.
+			// [0xc000d4c8]; 0x02000001: 0x80005a38 on [0xc000d518]) and answer status 0 without data. What those
+			// objects do with it has not been followed.
 			avset_send(lv1s, cid, 0);
+			return;
+		}
+		case 0x01000004:
+		{
+			// 0x8000cc70 on the AV manager [0xc000d4c8], the head the word at +8: the format checks of 0x80025b38 and
+			// 0x800260ec (status 14 when either fails), then the head's registers are set. Both check with 0x800258c0:
+			// the head at most 1, the halfword at +18 at most 1 and the word at +12 at most 16; the checks of the
+			// halfword at +16 and the word at +12 being 0 or 7 are skipped for a partition whose type byte (+584) is
+			// not 0, which 0x800073b8 sets to 2 for PS2_LPAR. 0x800260ec then has 0x800259cc check the head's mode
+			// (+208), which has to be 0 for such a partition: it is 0 from 0x8002634c until command 0x01000006 sets
+			// it (0x8002622c), and ps2_emu does not send that command.
+			const u32 head = read_from_ptr<be_t<u32>>(packet, 8);
+			const u32 format = read_from_ptr<be_t<u32>>(packet, 12);
+			const u16 half = read_from_ptr<be_t<u16>>(packet, 18);
+			avset_send(lv1s, cid, head > 1 || format > 16 || half > 1 ? 14 : 0);
+			return;
+		}
+		case 0x01000009:
+		case 0x0100000a:
+		{
+			// 0x8000bbcc and 0x8000bc58: call 0x800010dc or 0x8000111c on the AV manager and answer status 0 whatever
+			// they return
+			avset_send(lv1s, cid, 0);
+			return;
+		}
+		case 0x02000002:
+		{
+			// 0x8000c988 -> 0x80004b60 on [0xc000d518] with the parameters from +8: an output (byte 8) other than 0,
+			// 1, 0x10, 0x20 and 0x21, or a sampling frequency index (the word at +20) other than 2 to 7 (0x80004c70
+			// table), fails and the answer is status 17; otherwise 0x80004918 sets the audio block for that output and
+			// succeeds (status 0)
+			const u8 output = packet[8];
+			const u32 fs = read_from_ptr<be_t<u32>>(packet, 20);
+			const bool output_ok = output == 0 || output == 1 || output == 0x10 || output == 0x20 || output == 0x21;
+			avset_send(lv1s, cid, output_ok && fs - 2 <= 5 ? 0 : 17);
 			return;
 		}
 		case 0x02000003:
@@ -1278,6 +1380,15 @@ namespace
 			// 0x8000c8d0: hands the parameters (from +8) to 0x80004f60 on [0xc000d518], which sets the audio
 			// outputs from the first byte (0, 1, 0x10, 0x11, 0x20, 0x21) and byte 4 and always succeeds (status
 			// 0x11 would be its failure); status 0 without data
+			avset_send(lv1s, cid, 0);
+			return;
+		}
+		case 0x02000004:
+		case 0x02000005:
+		case 0x02000007:
+		{
+			// 0x8000c818, 0x8000c760 and 0x8000c5f0: 0x800056e0, 0x800059f0 and 0x80004ea8 on [0xc000d518] set the
+			// audio block and always succeed; status 0 without data (17 would be their failure)
 			avset_send(lv1s, cid, 0);
 			return;
 		}
@@ -1395,18 +1506,10 @@ namespace
 		}
 	}
 
-	// Raise the event receive port of a storage device whose request is done
-	//
-	// PROOF OF CONCEPT: ps2_emu never enables the plug of its storage port (it sets the bit
-	// in its mask bank at 0x225a0 after the one lv1_set_interrupt_mask of boot, 0x3d50), so its dispatcher
-	// (0x3490) only finds a done request when another interrupt of the thread comes. On the console that
-	// interrupt comes soon: the internal Bluetooth module is a USB device ps2_emu polls ("[BT-SCHED]"), whose
-	// transfers interrupt all the time. When this was written the model had no device on its USB ports, and while
-	// PPE thread 1 spins on the CDVD state (0x23718) it sends thread 0 no events either, so a drive command waited
-	// for the next FrameNumberOverflow (32.768 s). In place of the missing interrupts, an event receive port of the
-	// same thread whose plug is enabled is raised with it: ps2_emu's handler of such a port (0x38fc) takes the
-	// posted event bits and finds none, then the dispatcher goes on to the storage port. The model has a Bluetooth
-	// module now; whether its interrupts are enough without this has not been tested.
+	// Raise the event receive port of a storage device whose request is done. ps2_emu never enables the plug of
+	// that port (it sets the bit in its mask bank at 0x225a0 after the one lv1_set_interrupt_mask of boot,
+	// 0x3d50), so its dispatcher (0x3490) finds a done request at the thread's next interrupt: on the console as
+	// in the model, the transfers of the Bluetooth module ps2_emu polls ("[BT-SCHED]") interrupt all the time.
 	void raise_storage_port(lv1_state& lv1s, u64 dev_id)
 	{
 		const auto port = lv1s.storage_event_ports.find(dev_id);
@@ -1416,22 +1519,91 @@ namespace
 			return;
 		}
 
-		auto& outlet = lv1s.outlets.at(port->second);
-		raise_outlet(lv1s, outlet);
+		raise_outlet(lv1s, lv1s.outlets.at(port->second));
+	}
 
-		if (outlet.hw_thread == umax || lv1s.irq[outlet.hw_thread].mask[plug_word(outlet.plug)] & plug_bit(outlet.plug))
+	// A storage device: the request the call started runs here, without lv1's lock (a read of the disc can take
+	// tens of milliseconds, and ps2_emu's SPEs need the lock for their DMA translations), and its end is the
+	// device's interrupt: the request is done with its status and the device's event receive port is raised.
+	template <u64 DevId>
+	struct lv1_storage_thread
+	{
+		void operator()()
 		{
-			return;
-		}
+			auto& lv1s = g_fxo->get<lv1_state>();
+			u32 done = 0;
 
-		for (auto& [id, other] : lv1s.outlets)
-		{
-			if (&other != &outlet && other.event_port && other.hw_thread == outlet.hw_thread && lv1s.irq[other.hw_thread].mask[plug_word(other.plug)] & plug_bit(other.plug))
+			while (thread_ctrl::state() != thread_state::aborting)
 			{
-				raise_outlet(lv1s, other);
-				return;
+				if (lv1s.storage_started[DevId] == done)
+				{
+					thread_ctrl::wait_on(lv1s.storage_started[DevId], done);
+					continue;
+				}
+
+				std::function<u64()> run;
+				u64 tag;
+				{
+					std::lock_guard lock(lv1s.mutex);
+					run = lv1s.storage_running[DevId]->run;
+					tag = lv1s.storage_running[DevId]->tag;
+				}
+
+				const u64 status = run();
+
+				std::lock_guard lock(lv1s.mutex);
+				lv1s.storage_requests[DevId][tag] = lv1_state::storage_request{true, status};
+				lv1s.storage_running[DevId].reset();
+				done++;
+
+				raise_storage_port(lv1s, DevId);
+				lv1.trace("Storage device %u: tag %u done, status 0x%x", DevId, tag, status);
 			}
 		}
+
+		static constexpr auto thread_name = DevId == 1 ? "lv1 Flash"sv : DevId == 2 ? "lv1 BD Drive"sv : "lv1 Disk"sv;
+	};
+
+	// Start a request on a storage device. lv1's device classes keep a queue of 16 entries of 88 bytes and start
+	// a request at once when the entry the queue's head names is free (and, for the ATA and ATAPI devices, the
+	// drive is ready): the flash 0x28010c (entries at +0x1970, head +0x1ef8, started by 0x27b62c), the disk's ATA
+	// device 0x26e7b0 (+0x1860, head +0x1de8), the BD drive's ATAPI device 0x272be4 (+0x1880, head +0x1e08,
+	// started by 0x27212c). Otherwise the request waits in the queue: for the flash until the running one ends,
+	// for the drives for a timer (0x26ea14, 0x272f18). Neither is followed: the model stops when a request is
+	// sent to a device while one runs.
+	void storage_start(lv1_state& lv1s, u64 dev_id, u64 tag, std::function<u64()> run)
+	{
+		if (lv1s.storage_running.at(dev_id))
+		{
+			fmt::throw_exception("lv1 storage: a request to device %u while tag %u runs (lv1 queues it) is not implemented", dev_id, lv1s.storage_running[dev_id]->tag);
+		}
+
+		switch (dev_id)
+		{
+		case 1: g_fxo->need<named_thread<lv1_storage_thread<1>>>(); break;
+		case 2: g_fxo->need<named_thread<lv1_storage_thread<2>>>(); break;
+		case 3: g_fxo->need<named_thread<lv1_storage_thread<3>>>(); break;
+		default: fmt::throw_exception("lv1 storage: requests to device %u have not been followed", dev_id);
+		}
+
+		lv1s.storage_running[dev_id] = lv1_state::storage_command{tag, std::move(run)};
+		lv1s.storage_requests[dev_id][tag] = lv1_state::storage_request{false, 0};
+
+		lv1s.storage_started[dev_id]++;
+		lv1s.storage_started[dev_id].notify_one();
+	}
+
+	// Start a packet on the BD drive (storage device 2)
+	void bdvd_start(lv1_state& lv1s, u64 tag, std::span<const u8, 12> packet, u32 data, u32 size, bool to_memory)
+	{
+		std::array<u8, 12> copy;
+		std::copy(packet.begin(), packet.end(), copy.begin());
+
+		storage_start(lv1s, 2, tag, [&lv1s, copy, data, size, to_memory]()
+		{
+			std::lock_guard drive_lock(lv1s.bdvd_mutex);
+			return lv1_bdvd_packet(lv1s.bdvd, copy, size ? vm::_ptr<u8>(data) : nullptr, size, to_memory);
+		});
 	}
 }
 
@@ -1541,9 +1713,11 @@ namespace
 			return lv1s.vuart_irq_count > 0;
 		}
 
-		// APPROXIMATION (lv1.md, "Approximations"): an SPE's class outlet asks again while an enabled interrupt
-		// of that class is pending in the SPE (INT_Stat & INT_Mask); lv1's path from the SPE interrupt to the
-		// outlet has not been followed.
+		// An SPE's class outlet: its interrupt source (vtable 0x362998, made with the logical SPE at 0x2fb8d8)
+		// listens for the end of interrupt (0x2ffabc, its slot +16, which 0x2dfdc4 calls): it clears its flag
+		// (+104) and raises the outlet again when the class's INT_Stat of the physical SPE (priv1 0x140 + class *
+		// 8) has a bit of the mask set_spe_interrupt_mask keeps (+112, also written to INT_Mask, 0x2ffba4) set.
+		// Without a physical SPE it does not.
 		for (const auto& [id, spe] : lv1s.logical_spes)
 		{
 			for (u32 cls = 0; cls < 3; cls++)
@@ -1706,12 +1880,17 @@ namespace
 	// The RSX audio block's output, as far as ps2_emu uses it: what its FIFO takes is played by the emulator's
 	// audio backend.
 	//
-	// Known of the block: its DMA channel registers, laid out as Linux's snd_ps3 driver programs them
-	// (sound/ppc/snd_ps3_reg.h: channel n at 0x210 + 0x20 * n has KICK, SOURCE, DEST and DMASIZE; SOURCE holds
-	// the start address in bits 7..31, DMASIZE the blocks of 128 bytes less one, and a request bit stored in
-	// KICK starts the channel). ps2_emu's SPU2 program, on the SPE that mixes the PlayStation 2's sound, sends
-	// the FIFO (DEST 0x1001) 4096 bytes at a time from the I/O segment the partition allocated at 0x20000000,
-	// whose pages lv1_put_iopte put behind that SPE's local store (spu2_rsx.cc, ps2_emu.elf 0x40834).
+	// Known of the block: its registers as Linux's snd_ps3 driver programs them (sound/ppc/snd_ps3_reg.h), at
+	// those offsets from RSX register 0x80100, where the window lv1_gpu_device_map gives for the block begins
+	// (ps2_emu's 0x50080200 is the block's PS3_AUDIO_CONFIG, 0x200). DMA channel n (0 to 9) at 0x210 + 0x20 * n
+	// has KICK (bit 0 REQUEST, bits 16..20 the EVENT that makes the request active, 0 ALWAYS), SOURCE (start
+	// address in bits 7..31, target in bits 0..1, 2 system memory), DEST (the same, target 1 the audio FIFO) and
+	// DMASIZE (the blocks of 128 bytes less one). The FIFO addresses: 0x1000 + 0x100 * n the left data of serial
+	// output n (PS3_AUDIO_AO_3W_LDATA), 0x2000 + 0x400 * n the data of S/PDIF output n (PS3_AUDIO_AO_SPD_DATA).
+	// ps2_emu's SPU2 program, on the SPE that mixes the PlayStation 2's sound, sends serial output 0 (DEST
+	// 0x1001) 4096 bytes at a time from the I/O segment the partition allocated at 0x20000000, whose pages
+	// lv1_put_iopte put behind that SPE's local store (spu2_rsx.cc, ps2_emu.elf 0x40834), and S/PDIF output 0
+	// (DEST 0x2001 to 0x2301) 256 bytes once at the start; all with EVENT ALWAYS.
 	//
 	// PROOF OF CONCEPT: the block itself is not modelled. What the model takes from watching the program's
 	// requests, not from the block:
@@ -1721,6 +1900,7 @@ namespace
 	// - the requests that read the ring of four buffers at the start of the segment carry the sound, and those
 	//   that read I/O address 0x20004200 are what the program sends while its mixer has nothing ready: they are
 	//   played as silence;
+	// - only serial output 0 is played; a request to an S/PDIF output is over at once;
 	// - a request's bit in KICK is kept until its samples would have left the FIFO at that rate;
 	// - the program learns that the FIFO took a buffer from its signal notification 2 (lv1_audio_thread).
 	struct lv1_audio_out
@@ -1803,9 +1983,14 @@ namespace
 	// (local store 0x140) hands to 0xbc20. Bit 8 marks the buffer sent before as free (state 3 -> 0 at +0x1010 of
 	// its record; only a free buffer is filled and sent again, 0xad50..0xad64) and bit 0 has it send the next one
 	// (0xbcf8: one call of 0xacb0); bit 4 has it send two.
-	// PROOF OF CONCEPT: who stores that signal on the console (the audio block itself or ps2_emu's interrupt
-	// handler) has not been determined. The model signals 0x101 for every buffer taken, once the queue the host
-	// plays from holds less than queue_frames, so that queue paces the program as the FIFO would.
+	// On the console an RSX unit at 0x8a000 stores to it: ps2_emu maps the SPE's page with signal notification 2
+	// at I/O address 0x30000000 (0x4088c..0x408c0) and programs that unit's entries (0x8a200 + 0x10 * i: the I/O
+	// address, a value 0x1, 0x10, 0x100, ...) and the table that routes event sources to them (0x8a030..); the
+	// signal is in OR mode. See lv1.md, "RSX registers, audio and video".
+	// PROOF OF CONCEPT: which hardware event each source is has no public description, so the unit is not
+	// modelled. The model signals 0x101 (the entries of sources 4..7 and 16, 0x100 and 0x1) for every buffer
+	// taken, once the queue the host plays from holds less than queue_frames, so that queue paces the program
+	// as the FIFO would.
 	struct lv1_audio_thread
 	{
 		void operator()()
@@ -1875,7 +2060,7 @@ namespace
 				return false;
 			}
 
-			const u64 lpar = page->second + (addr & 0xfff);
+			const u64 lpar = page->second.lpar_addr + (addr & 0xfff);
 			const auto spe_region = lv1s.spe_regions.upper_bound(lpar);
 
 			if (spe_region != lv1s.spe_regions.begin() && lpar - std::prev(spe_region)->first < SPU_LS_SIZE)
@@ -1904,6 +2089,22 @@ namespace
 		return true;
 	}
 
+	// The RSX register where the audio block's register space begins (see lv1_audio_out), and its DMA channels
+	constexpr u64 audio_block = 0x80100;
+	constexpr u64 audio_dmac = audio_block + 0x210;
+	constexpr u32 audio_channels = 10;
+
+	// Channel n's KICK register, if reg is one
+	std::optional<u32> audio_kick_channel(u64 reg)
+	{
+		if (reg >= audio_dmac && reg < audio_dmac + 0x20 * audio_channels && (reg - audio_dmac) % 0x20 == 0)
+		{
+			return static_cast<u32>((reg - audio_dmac) / 0x20);
+		}
+
+		return std::nullopt;
+	}
+
 	// A request of the audio block's DMA channel n: a request bit stored in its KICK register. The caller holds
 	// lv1's lock.
 	void lv1_audio_kick(lv1_state& lv1s, u32 n)
@@ -1914,18 +2115,32 @@ namespace
 			return found != lv1s.gpu_registers.end() ? found->second : 0;
 		};
 
-		const u32 base = 0x80210 + n * 0x20;
+		const u64 base = audio_dmac + n * 0x20;
+		const u32 kick = reg(base);
 		const u32 source = reg(base + 4) & ~0x7fu;
 		const u32 dest = reg(base + 8);
-		const u32 bytes = ((reg(base + 12) & 0xffff) + 1) * 128;
+		const u32 bytes = ((reg(base + 12) & 0x7f) + 1) * 128;
+
+		// A request that waits for an event, and a source or destination of another target, are not followed.
+		// ps2_emu's sources have target 3, which Linux does not name (it uses 2, system memory); taken as an I/O
+		// address (lv1_io_read), where ps2_emu put its buffers (an inference from the addresses it uses).
+		if (kick & (0x1f << 16) || (reg(base + 4) & 3) != 3 || (dest & 3) != 1)
+		{
+			fmt::throw_exception("Audio DMA channel %u: KICK 0x%x, SOURCE 0x%x, DEST 0x%x is not implemented", n, kick, reg(base + 4), dest);
+		}
 
 		g_fxo->need<lv1_audio_out>();
 		auto& out = g_fxo->get<lv1_audio_out>();
 		const u64 now = get_system_time();
 
-		// Only a request to the audio FIFO is followed; any other is over at once
-		if ((dest & 0xf000) != 0x1000)
+		// Only serial output 0's left data (0x1000) is played; a request to an S/PDIF output is over at once
+		if ((dest & ~0x7fu) != 0x1000)
 		{
+			if ((dest & ~0x7fu) - 0x2000 >= 0x800)
+			{
+				fmt::throw_exception("Audio DMA channel %u: destination 0x%x is not implemented", n, dest);
+			}
+
 			std::lock_guard lock(out.mutex);
 			out.done_at[n] = now;
 			return;
@@ -2007,12 +2222,36 @@ namespace
 		lv1s.gpu_registers[reg] = value;
 		lv1.trace("RSX register 0x%x <- 0x%x", reg, value);
 
-		// The audio block's DMA channels (Linux sound/ppc/snd_ps3_reg.h: PS3_AUDIO_DMAC_REGBASE(n) = 0x210 + 0x20 *
-		// n, then KICK, SOURCE, DEST and DMASIZE): a request bit stored in KICK starts the channel
-		if (reg >= 0x80210 && reg < 0x80210 + 0x20 * 32 && (reg - 0x80210) % 0x20 == 0 && value & 1)
+		if (reg == 0x200218)
 		{
-			lv1_audio_kick(lv1s, static_cast<u32>((reg - 0x80210) / 0x20));
+			lv1s.video_in_dest_parity = lv1s.video_in_read_parity;
 		}
+
+		// The audio block's DMA channels (see lv1_audio_out): a request bit stored in KICK starts the channel
+		if (const auto channel = audio_kick_channel(reg); channel && value & 1)
+		{
+			lv1_audio_kick(lv1s, *channel);
+		}
+	}
+
+	// The video input's signal, on the host's clock: an NTSC interlaced one, 15734 lines a second and 262 lines a
+	// field (lines 0..261 of field n follow each other; the field's parity is n & 1)
+	struct video_in_position
+	{
+		u64 field;
+		u32 line;
+	};
+
+	video_in_position video_in_now(u64 time_us)
+	{
+		const u64 lines = static_cast<u64>(u128{time_us} * 15734 / 1'000'000);
+		return {lines / 262, static_cast<u32>(lines % 262)};
+	}
+
+	// When line `line` of field `field` begins, in the host's microseconds
+	u64 video_in_time(u64 field, u32 line)
+	{
+		return static_cast<u64>(((u128{field} * 262 + line) * 1'000'000 + 15733) / 15734);
 	}
 
 	u32 rsx_register_load(lv1_state& lv1s, u64 reg)
@@ -2020,27 +2259,23 @@ namespace
 		const auto found = lv1s.gpu_registers.find(reg);
 		u32 value = found != lv1s.gpu_registers.end() ? found->second : 0;
 
-		// The audio block (ps2_emu.elf's spu2_rsx.cc): after setting bits 28 to 31 of 0x86104 it waits for bits
-		// 12 to 15 of that register, then for bit 27 of 0x87300 (0x40f5c..0x41128); to stop, it waits for those
-		// bits to go away again (0x40484..0x40588, with 0x87500 as well).
-		// PROOF OF CONCEPT: the block is not modelled; the status bits follow the enable bits as the driver
-		// expects them.
-		if (reg == 0x86104)
+		// The audio block (ps2_emu.elf's spu2_rsx.cc): after enabling the serial outputs in PS3_AUDIO_AO_3WMCTRL
+		// (0x6004, RSX 0x86104: ASOEN(n), bit 31 - n) it waits for them to run (ASORUN(n), bit 15 - n), then
+		// enables S/PDIF output 0 (PS3_AUDIO_AO_SPDCTRL(0), 0x7200, RSX 0x87300: SPOEN, bit 31) and waits for it
+		// to run (SPORUN, bit 27) (0x40f5c..0x41128); to stop, it waits for those bits to go away again
+		// (0x40484..0x40588, with S/PDIF output 1, 0x87500, as well). Linux snd_ps3_reg.h names the bits.
+		// PROOF OF CONCEPT: the outputs and their clocks are not modelled; an output runs as soon as it is enabled.
+		if (reg == audio_block + 0x6004)
 		{
-			value |= (value >> 16) & 0xf000;
+			value = (value & ~0xf000u) | ((value >> 16) & 0xf000);
 		}
-		else if (reg == 0x87300 || reg == 0x87500)
+		else if (reg == audio_block + 0x7200 || reg == audio_block + 0x7400)
 		{
-			const auto enables = lv1s.gpu_registers.find(0x86104);
-
-			if (enables != lv1s.gpu_registers.end() && enables->second & 0xf0000000)
-			{
-				value |= 0x08000000;
-			}
+			value = (value & ~0x08000000u) | ((value >> 4) & 0x08000000);
 		}
-		else if (reg >= 0x80210 && reg < 0x80210 + 0x20 * 32 && (reg - 0x80210) % 0x20 == 0)
+		else if (const auto channel = audio_kick_channel(reg))
 		{
-			value = lv1_audio_kick_value(static_cast<u32>((reg - 0x80210) / 0x20), value);
+			value = lv1_audio_kick_value(*channel, value);
 		}
 		// The video input (where the GS's picture comes into the RSX). ps2_emu reads its status through device 6
 		// at 0x50100000 in HDMIExtSyncProcess (0x78440..) and ExtSyncCheck (0x77cf0):
@@ -2060,8 +2295,12 @@ namespace
 		}
 		else if (reg == 0x200294)
 		{
-			const u32 line = static_cast<u32>(get_system_time() * 15734 / 1'000'000 % 262);
-			value = (value & ~0x0fff0000u) | line << 16;
+			// Bits 16..27 the line and bit 31 the parity of the field the signal is in, which ps2_emu reads in the
+			// field's vertical blank (0x7886c) to point the capture at that field's destination (see
+			// lv1_video_in_frame)
+			const auto now = video_in_now(get_system_time());
+			lv1s.video_in_read_parity = static_cast<u32>(now.field & 1);
+			value = (value & ~0x8fff0000u) | now.line << 16 | lv1s.video_in_read_parity << 31;
 		}
 
 		lv1.trace("RSX register 0x%x -> 0x%x", reg, value);
@@ -2212,8 +2451,9 @@ void lv1_device_access(u64 lpar_addr, u8* data, u32 size, bool store)
 		{
 			// APPROXIMATION (lv1.md, "Approximations"): ps2_emu stores a word to the first half of SPU_Cfg
 			// (0x3f400, 3 again after the loader's doubleword store of 3 at 0x1cc54). That half is bits 0:31,
-			// reserved (the modes are bits 62:63), and an access of another size than the register's is not
-			// defined by the handbook; the model ignores it.
+			// reserved (the modes are bits 62:63, CBEA v1.01 16.4), and a privilege register whose high word is
+			// reserved does not allow a write of the high word (Cell BE Registers v1.5, 1.2, Table 1-2): what the SPE
+			// does with one is not defined. The model ignores it, as a write to reserved bits is (1.3).
 			lv1.trace("SPE %u privilege 2 0x%x <- word 0x%x (ignored)", spe_id, reg, read_from_ptr_unsafe<be_t<u32>>(data, 0));
 			return;
 		}
@@ -2230,12 +2470,19 @@ void lv1_device_access(u64 lpar_addr, u8* data, u32 size, bool store)
 		{
 		case 0x4000:
 		{
-			// SPU_Out_Intr_Mbox (Cell BE Handbook v1.1 Table 3-1, privilege 2 area): the SPU's outbound interrupt
-			// mailbox, which ps2_emu's "sif" program writes for the PPE. Reading takes the value, which is in the
-			// low word. PROOF OF CONCEPT: reading an empty mailbox gives what it last held, as RPCS3's pop() does.
+			// SPU_Out_Intr_Mbox (CBEA v1.01 15.12): the SPU's outbound interrupt mailbox, which ps2_emu's "sif"
+			// program writes for the PPE. Reading takes the value, which is in the low word; the data of a read of an
+			// empty mailbox is undefined, and the model stops there (ps2_emu reads it when the SPE has written it, no
+			// empty read in the in-game test). A read also sets the SPU outbound interrupt mailbox available event
+			// (Me), which the emulator's SPU does not implement: an SPE that enables it stops (spu_thread::get_events).
 			if (store)
 			{
 				fmt::throw_exception("Store to SPU_Out_Intr_Mbox of logical SPE %u", spe_id);
+			}
+
+			if (!spu->ch_out_intr_mbox.get_count())
+			{
+				fmt::throw_exception("SPU_Out_Intr_Mbox of logical SPE %u read while empty: what the SPE gives then has not been determined", spe_id);
 			}
 
 			write_to_ptr_unsafe<be_t<u64>>(data, spu->ch_out_intr_mbox.pop());
@@ -2612,118 +2859,191 @@ namespace rsx
 // turns the capture on), 0x150a000 and 0x2d00 for an NTSC signal, takes what is captured as a 2880x240 A8R8G8B8
 // texture, one field, copies it with a first pass of its own and deinterlaces three fields into 720x480 frames.
 //
-// PROOF OF CONCEPT: the block is not modelled, and neither is the timing of the signal. Each picture the EE+GS
-// core hands over becomes one field of 240 lines: the lines of the field the GS's vertical blank begins (as the
-// core reports it), every pixel of 720 repeated 4 times across the 2880 texels of a line, which is what the size
-// of the texture suggests; the lines of 0x200284 (bits 16..27) bound the field.
+// PROOF OF CONCEPT: the block is not modelled, and the signal's timing is an NTSC interlaced one on the host's
+// clock (video_in_now). At each field of that clock the GS's last picture becomes one field of 240 lines: the lines
+// of the field's parity, every pixel of 720 repeated 4 times across the 2880 texels of a line, which is what the
+// size of the texture suggests; the lines of 0x200284 (bits 16..27) bound the field.
 //
-// ps2_emu keeps two capture buffers (+0 and +4 of its video input state, at 0x72b3ac in ps2_emu.elf 4.93). It
-// names the first in 0x200218 and its first pass samples the second; what moves a field from one to the other on
-// the console (the block itself, or a copy ps2_emu asks for that the model does not run) has not been determined.
-// The model reads the second address from ps2_emu's memory, when the first one there is the destination it gave
-// the block, and writes the even fields to the first buffer and the odd fields to the second. As far as the
-// screen shows, the picture then has the lines of one field only, doubled: half the vertical resolution of the
-// signal. (Writing every field to both buffers shows both fields, but ps2_emu weaves them with a parity that
-// follows the status registers above and not the fields: a still picture gets line artefacts, and the whole
-// picture moves a line whenever the two drift apart.)
-constexpr u32 ps2_emu_video_in_buffers = 0x72b3ac;
+// ps2_emu points the capture at one of two destinations by the parity of the field (+176 and +180 of its video
+// input state, 0x150a000 and 0x20ea800 for NTSC): in a field's vertical blank it reads bit 31 of 0x200294 (0x7886c)
+// and stores the matching address in bits 4..31 of 0x200218 (0x78c3c, 0x7890c); its first pass samples the second
+// destination as a texture (0x77910, 0x74238). The model captures into the destination ps2_emu stored last the
+// lines of the parity ps2_emu had read when it stored it, so that each destination holds the field ps2_emu takes it
+// for even when ps2_emu, slower here than on the console, leaves a field out. Taking the parity from the signal's
+// clock instead wove the fields the wrong way round whenever ps2_emu fell a field behind: edges got comb lines and
+// the picture jumped a line.
 
-void lv1_video_in_frame(const u32* pixels, u32 width, u32 height, u32 pitch, u32 field)
+namespace
 {
-	auto& lv1s = g_fxo->get<lv1_state>();
-
-	u32 dest = 0, line_pitch = 0, lines = 0;
-
+	// One field of the GS's picture into the capture buffer of its parity, on the video input's thread
+	void video_in_field(const u8* pixels, u32 width, u32 height, u32 pitch)
 	{
-		reader_lock lock(lv1s.mutex);
+		auto& lv1s = g_fxo->get<lv1_state>();
 
-		const auto reg = [&](u64 r) -> u32
+		u32 dest = 0, line_pitch = 0, lines = 0, field = 0;
+
 		{
-			const auto found = lv1s.gpu_registers.find(r);
-			return found != lv1s.gpu_registers.end() ? found->second : 0;
-		};
+			reader_lock lock(lv1s.mutex);
 
-		// The capture is off, or there is no picture
-		if (!(reg(0x20021c) & 1) || !pixels || !width || !height)
+			const auto reg = [&](u64 r) -> u32
+			{
+				const auto found = lv1s.gpu_registers.find(r);
+				return found != lv1s.gpu_registers.end() ? found->second : 0;
+			};
+
+			// The capture is off, or there is no picture
+			if (!(reg(0x20021c) & 1) || !pixels || !width || !height)
+			{
+				return;
+			}
+
+			dest = reg(0x200218);
+			field = lv1s.video_in_dest_parity;
+			line_pitch = reg(0x20021c) & ~0xffu;
+			lines = std::min<u32>((reg(0x200284) >> 16) & 0xfff, 240);
+		}
+
+		const auto rsx = rsx::get_current_renderer();
+
+		if (!rsx || !line_pitch || !lines)
 		{
 			return;
 		}
 
-		dest = reg(0x200218);
-		line_pitch = reg(0x20021c) & ~0xffu;
-		lines = std::min<u32>((reg(0x200284) >> 16) & 0xfff, 240);
-	}
+		field &= 1;
 
-	const auto rsx = rsx::get_current_renderer();
+		// The destination the partition gave last: bits 4..31 of 0x200218 (bits 0..1 are a mode, ps2_emu 0x78918)
+		const u32 buffer = dest & ~0xfu;
 
-	if (!rsx || !line_pitch || !lines)
-	{
-		return;
-	}
+		const u64 size = u64{line_pitch} * lines;
 
-	field &= 1;
-
-	// The buffer of the field's parity (see above)
-	u32 buffer = dest;
-
-	if (field && vm::check_addr(ps2_emu_video_in_buffers, vm::page_readable, 8) && vm::read32(ps2_emu_video_in_buffers) == dest)
-	{
-		buffer = vm::read32(ps2_emu_video_in_buffers + 4);
-	}
-
-	const u64 size = u64{line_pitch} * lines;
-
-	if (buffer + size > rsx->local_mem_size)
-	{
-		return;
-	}
-
-	// The field is made aside, then copied in one go
-	static thread_local std::vector<u8> s_field;
-	s_field.resize(size);
-
-	const u32 texels = line_pitch / 4;
-
-	for (u32 y = 0; y < lines; y++)
-	{
-		// The frame line this field line shows, then the GS picture's line under it
-		const u32 frame_line = y * 2 + field;
-		const u32 src_y = std::min(frame_line * height / (lines * 2), height - 1);
-		const u8* const src = reinterpret_cast<const u8*>(pixels) + u64{src_y} * pitch;
-		u8* const dst = s_field.data() + u64{y} * line_pitch;
-
-		for (u32 x = 0; x < texels; x++)
+		if (buffer + size > rsx->local_mem_size)
 		{
-			const u32 src_x = std::min(x / 4 * width / (texels / 4), width - 1);
-			const u8* const p = src + src_x * 4;
-
-			// The GS's pixels are R, G, B, A in memory order; A8R8G8B8 in the RSX's memory is A, R, G, B
-			dst[x * 4 + 0] = 0xff;
-			dst[x * 4 + 1] = p[0];
-			dst[x * 4 + 2] = p[1];
-			dst[x * 4 + 3] = p[2];
+			return;
 		}
-	}
 
-	// The RSX's caches of that memory learn of the stores as from a write fault on each page: the host thread that
-	// runs the EE is not one of the emulator's, so a real fault would not reach that handler. They are told before
-	// the copy and again after it, since a cache filled while the copy was being made holds half of the old field.
-	const u32 addr = rsx::constants::local_mem_base + buffer;
+		// The field is made aside, then copied in one go
+		static thread_local std::vector<u8> s_field;
+		s_field.resize(size);
 
-	const auto notify_rsx = [&]()
-	{
-		if (rsx::g_access_violation_handler)
+		const u32 texels = line_pitch / 4;
+
+		for (u32 y = 0; y < lines; y++)
 		{
-			for (u32 page = addr & ~0xfffu; page < addr + size; page += 0x1000)
+			// The frame line this field line shows, then the GS picture's line under it
+			const u32 frame_line = y * 2 + field;
+			const u32 src_y = std::min(frame_line * height / (lines * 2), height - 1);
+			const u8* const src = pixels + u64{src_y} * pitch;
+			u8* const dst = s_field.data() + u64{y} * line_pitch;
+
+			for (u32 x = 0; x < texels; x++)
 			{
-				rsx::g_access_violation_handler(page, true);
+				const u32 src_x = std::min(x / 4 * width / (texels / 4), width - 1);
+				const u8* const p = src + src_x * 4;
+
+				// The GS's pixels are R, G, B, A in memory order; A8R8G8B8 in the RSX's memory is A, R, G, B
+				dst[x * 4 + 0] = 0xff;
+				dst[x * 4 + 1] = p[0];
+				dst[x * 4 + 2] = p[1];
+				dst[x * 4 + 3] = p[2];
 			}
 		}
+
+		// The RSX's caches of that memory learn of the stores as from a write fault on each page: the copy goes through
+		// the memory's own mapping, so no fault reaches that handler. They are told before the copy and again after it,
+		// since a cache filled while the copy was being made holds half of the old field.
+		const u32 addr = rsx::constants::local_mem_base + buffer;
+
+		const auto notify_rsx = [&]()
+		{
+			if (rsx::g_access_violation_handler)
+			{
+				for (u32 page = addr & ~0xfffu; page < addr + size; page += 0x1000)
+				{
+					rsx::g_access_violation_handler(page, true);
+				}
+			}
+		};
+
+		notify_rsx();
+		std::memcpy(vm::get_super_ptr<u8>(addr), s_field.data(), size);
+		notify_rsx();
+	}
+
+	// The GS's last picture, as the EE+GS core hands it over, and the thread that captures it. The capture follows
+	// the signal's clock (video_in_now), the one ps2_emu follows through the line and parity it reads: in the middle
+	// of each field (line 150, well after the vertical blank in which ps2_emu points the capture) the field's lines
+	// of the GS's last picture go where 0x200218 points. Capturing as the core's pictures came instead put two
+	// fields into one destination now and then, the two clocks being apart, and the picture jumped a line.
+	struct lv1_video_in
+	{
+		std::mutex mutex;
+
+		// The last picture, 4 bytes a pixel, its lines packed
+		std::vector<u8> pixels;
+		u32 width = 0;
+		u32 height = 0;
 	};
 
-	notify_rsx();
-	std::memcpy(vm::get_super_ptr<u8>(addr), s_field.data(), size);
-	notify_rsx();
+	struct lv1_video_in_thread
+	{
+		void operator()()
+		{
+			auto& vin = g_fxo->get<lv1_video_in>();
+			std::vector<u8> pixels;
+			u64 last_field = umax;
+
+			while (thread_ctrl::state() != thread_state::aborting)
+			{
+				// The middle of a field not captured yet
+				const u64 now = get_system_time();
+				const auto pos = video_in_now(now);
+
+				if (pos.field == last_field || pos.line < 150)
+				{
+					const u64 at = video_in_time(pos.field == last_field ? pos.field + 1 : pos.field, 150);
+					thread_ctrl::wait_for(std::clamp<u64>(at > now ? at - now : 0, 1, 1000));
+					continue;
+				}
+
+				const u64 field = pos.field;
+				u32 width, height;
+
+				{
+					std::lock_guard lock(vin.mutex);
+					pixels = vin.pixels;
+					width = vin.width;
+					height = vin.height;
+				}
+
+				last_field = field;
+				video_in_field(pixels.data(), width, height, width * 4);
+			}
+		}
+
+		static constexpr auto thread_name = "lv1 Video Input"sv;
+	};
+}
+
+void lv1_video_in_frame(const u32* pixels, u32 width, u32 height, u32 pitch, u32 /*field*/)
+{
+	if (!pixels || !width || !height)
+	{
+		return;
+	}
+
+	auto& vin = g_fxo->get<lv1_video_in>();
+	std::lock_guard lock(vin.mutex);
+
+	vin.pixels.resize(usz{width} * height * 4);
+
+	for (u32 y = 0; y < height; y++)
+	{
+		std::memcpy(vin.pixels.data() + usz{y} * width * 4, reinterpret_cast<const u8*>(pixels) + usz{y} * pitch, usz{width} * 4);
+	}
+
+	vin.width = width;
+	vin.height = height;
 }
 
 u8* lv1_ps2_bridge_dma(u32 bus_addr, u32 size)
@@ -3276,9 +3596,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			fmt::throw_exception("lv1_allocate_memory(0x%x, %u, 0x%x, 0x%x) is not implemented", size, page_shift, arg3, flags);
 		}
 
-		// APPROXIMATION (lv1.md, "Approximations"): the physical memory lv1 has left and any limit it keeps for
-		// the partition have not been followed; the allocation succeeds. In the PS2 mode the GameOS partition does
-		// not exist, and ps2_emu's memory card cache (0x10fcc, 17 MB) is this memory.
+		// lv1 keeps no limit per partition here (0x2dee58 checks only the arguments): the pages come one by one
+		// from the memory pool of the partition's node (0x2df204, the partition's byte at +152 being clear), a
+		// buddy allocator that tries to reclaim pages once before it fails (0x2c14bc).
+		// APPROXIMATION (lv1.md, "Approximations"): whether that pool has the pages left depends on everything lv1,
+		// its processes and the partition took since the boot, which has not been followed; the allocation
+		// succeeds. ps2_emu's memory card cache (0x10fcc, 17 MB) is this memory.
 		ppu.state += cpu_flag::wait;
 		std::unique_lock lock(lv1s.mutex);
 
@@ -3530,14 +3853,17 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 	case 66:
 	case 67:
 	{
-		// lv1_clear_spe_interrupt_status(spe_id, class, status, 0) (66) and lv1_get_spe_interrupt_status(spe_id,
-		// class) -> status (67), Linux's names and arguments (asm/lv1call.h; ps2_emu.elf's interrupt handlers
-		// get with 67 and clear what they got with 66, 0x1c4b0 and 0x1c518): the INT_Stat register of the
-		// class, and the bits to clear in it. PROOF OF CONCEPT: lv1's handlers have not been followed; the
-		// register is the raw SPU's.
+		// lv1_clear_spe_interrupt_status(spe_id, class, status, dsisr) (66, lv1 4.93 0x2fe208 -> 0x2fdfc8 -> the SPE
+		// object's 0x2fa2b0) and lv1_get_spe_interrupt_status(spe_id, class) -> status (67, 0x2feba4 -> 0x2fe974 ->
+		// 0x2fa45c); ps2_emu.elf's interrupt handlers get with 67 and clear what they got with 66 (0x1c4b0,
+		// 0x1c518). A class above 2 is ILLEGAL (second argument), an SPE the partition does not hold NO_ENTRY
+		// (first). Without a physical SPE the status is 0 and a clear does nothing. Otherwise lv1 reads, or clears,
+		// the class's INT_Stat through a mask of its own (0x329a98): class 0 hides bits 3 and 32 from the
+		// partition. A clear of class 1 with bit 1 also stores the fourth argument, masked with 0x4e400000, as
+		// the SPE's MFC DSISR (0x2fa328), which belongs to the translation faults the model does not have.
 		const u64 spe_id = in[3];
 		const u64 int_class = in[4];
-		lv1.trace("lv1_%s_spe_interrupt_status(spe_id=%u, class=%u, 0x%x)", code == 67 ? "get" : "clear", spe_id, int_class, in[5]);
+		lv1.trace("lv1_%s_spe_interrupt_status(spe_id=%u, class=%u, 0x%x, 0x%x)", code == 67 ? "get" : "clear", spe_id, int_class, in[5], in[6]);
 
 		if (int_class > 2)
 		{
@@ -3555,37 +3881,133 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			return;
 		}
 
+		static constexpr u64 class_masks[3]{0xfffffffefffffff7, umax, umax};
+
 		ppu.gpr[3] = LV1_SUCCESS;
+
+		if (code == 67)
+		{
+			ppu.gpr[4] = found->second.spu ? found->second.spu->int_ctrl[int_class].stat & class_masks[int_class] : 0;
+			return;
+		}
 
 		if (!found->second.spu)
 		{
 			return;
 		}
 
-		if (code == 67)
+		if (int_class == 1 && in[5] & 2)
 		{
-			ppu.gpr[4] = found->second.spu->int_ctrl[int_class].stat;
-		}
-		else
-		{
-			found->second.spu->int_ctrl[int_class].clear(in[5]);
+			fmt::throw_exception("lv1_clear_spe_interrupt_status(): a class 1 segment fault of logical SPE %u (MFC DSISR 0x%x) is not implemented", spe_id, in[6]);
 		}
 
+		found->second.spu->int_ctrl[int_class].clear(in[5] & class_masks[int_class]);
 		return;
 	}
 	case 15:
 	{
-		// lv1_put_iopte(ioas_id, ioif_addr, lpar_addr, io_id, flags) (Linux's name and arguments): one page of
-		// partition memory behind an address of an I/O segment the partition allocated. ps2_emu puts the
-		// buffer its SPU2 SPE mixes into (in that SPE's local store) behind the segment the RSX audio block
-		// reads (spu2_rsx.cc, 0x40834). PROOF OF CONCEPT: lv1's handler has not been followed and the audio
-		// block is not modelled, so the entry is only noted.
-		lv1.trace("lv1_put_iopte(ioas_id=%u, ioif_addr=0x%x, lpar_addr=0x%x, io_id=%u, flags=0x%x)", in[3], in[4], in[5], in[6], in[7]);
+		// lv1_put_iopte(ioas_id, ioif_addr, lpar_addr, io_id, flags) (lv1 4.93 0x2d8328 -> 0x2d7e9c, registered at
+		// boot): an entry of the I/O page table, so that a device reaches a page of the partition at an address of
+		// one of its I/O segments. ps2_emu puts the buffer its SPU2 SPE mixes into (in that SPE's local store)
+		// behind the segment the RSX audio block reads, with flags 0xc000000000000800 (spu2_rsx.cc, 0x40834). In
+		// lv1's order:
+		// - the I/O address space: lv1 has one, 0 (its count at 0x373d70 is 1), NO_ENTRY otherwise (first
+		//   argument); the address within the space, 1 << 35 bytes (0x2d945c), ILLEGAL otherwise (second); the
+		//   ioid at most 2047, ILLEGAL otherwise (fourth); flag bits 12 to 58 ILLEGAL (fifth);
+		// - the ioid the partition's, ACCESS_VIOLATION otherwise (fourth), with three exceptions (0x2d8040..0x2d80a8):
+		//   ioid 1, ioid 0 when the loader parameter sys.pci.share is set (0x2d93dc), and any ioid for a partition
+		//   with the byte at +152 of its object set. That byte is clear for the PS2 partition: lv1's only stores to
+		//   it are the partition's constructor (0x2ccb1c, 0) and the creation of lv1's own system partition at boot
+		//   (0x3b0188, 1). Whether sys.pci.share is set has not been determined: ioid 0 stops;
+		// - the segment (the address >> 28) the partition's, NO_ENTRY otherwise (second);
+		// - then 0x2d6248: the partition address aligned to the segment's page and the offset within the
+		//   segment's size, ILLEGAL otherwise (second). With neither of the two top flag bits (the page
+		//   protection) set the entry is taken out; otherwise the partition address has to lie in one of the
+		//   partition's regions (0x2ce74c, NO_ENTRY otherwise, second) and the entry is written.
+		// Failures of lv1's own allocations along the way are not modelled.
+		const u64 ioas_id = in[3];
+		const u64 ioif_addr = in[4];
+		const u64 lpar_addr = in[5];
+		const u64 io_id = in[6];
+		const u64 flags = in[7];
+		lv1.trace("lv1_put_iopte(ioas_id=%u, ioif_addr=0x%x, lpar_addr=0x%x, io_id=%u, flags=0x%x)", ioas_id, ioif_addr, lpar_addr, io_id, flags);
 
-		// Kept for the audio block's DMA (lv1_audio_kick), pages of 4 KB as ps2_emu allocates its segment
+		if (ioas_id != 0)
 		{
-			std::lock_guard lock(lv1s.mutex);
-			lv1s.iopte[in[4] & ~0xfffull] = in[5] & ~0xfffull;
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			return;
+		}
+
+		if (ioif_addr >> 35)
+		{
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			return;
+		}
+
+		if (io_id > 2047)
+		{
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			return;
+		}
+
+		if (flags & 0x07fffffffffff000)
+		{
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 16);
+			return;
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (io_id != 1 && !lv1s.guest_ioids.contains(io_id))
+		{
+			if (io_id == 0)
+			{
+				fmt::throw_exception("lv1_put_iopte(): ioid 0, which lv1 lets through when sys.pci.share is set (not determined)");
+			}
+
+			ppu.gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 8);
+			return;
+		}
+
+		const auto segment = lv1s.guest_io_segments.find(ioif_addr & ~0xfffffffull);
+
+		if (segment == lv1s.guest_io_segments.end())
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			return;
+		}
+
+		const u64 page = 1ull << segment->second.page_shift;
+
+		if (lpar_addr & (page - 1) || (ioif_addr & 0xfffffff) >= segment->second.size)
+		{
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			return;
+		}
+
+		// The entry, kept by 4 KB pages for the audio block's DMA (lv1_io_read)
+		const u64 ioif_page = ioif_addr & ~(page - 1);
+
+		if (!(flags >> 62))
+		{
+			for (u64 i = 0; i < page; i += 0x1000)
+			{
+				lv1s.iopte.erase(ioif_page + i);
+			}
+
+			ppu.gpr[3] = LV1_SUCCESS;
+			return;
+		}
+
+		if (!lpar_page_owned(lv1s, lpar_addr, 1))
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			return;
+		}
+
+		for (u64 i = 0; i < page; i += 0x1000)
+		{
+			lv1s.iopte[ioif_page + i] = {lpar_addr + i, io_id};
 		}
 
 		ppu.gpr[3] = LV1_SUCCESS;
@@ -3601,36 +4023,175 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 	case 196:
 	{
 		// The Gigabit Ethernet device's multicast addresses (185, 186), transmit DMA (187, 188) and receive DMA
-		// (189, 190), Linux's lv1_net_* calls, and two more of that family Linux does not name (195, 196).
-		// PROOF OF CONCEPT: the device's traffic is not modelled (the model's cable is unplugged); the calls
-		// are answered as done.
-		lv1.warning("lv1 net call %u(0x%x, 0x%x, 0x%x, 0x%x, 0x%x) is answered as done", code, in[3], in[4], in[5], in[6], in[7]);
+		// (189, 190), Linux's lv1_net_* calls, and two more of that family Linux does not name (195, 196); lv1
+		// 4.93 0x307238, 0x3076dc, 0x307498, 0x307030, 0x3087cc, 0x3085c8, 0x307b48, 0x30793c. The device's
+		// traffic is not modelled. ps2_emu does not make these calls with the link down (the model's cable is
+		// unplugged, lv1_net_control 2).
+		fmt::throw_exception("lv1 net call %u(0x%x, 0x%x, 0x%x, 0x%x, 0x%x): not implemented", code, in[3], in[4], in[5], in[6], in[7]);
+	}
+	case 117:
+	{
+		// lv1_release_io_segment(ioas_id, ioif_addr) (lv1 4.93 0x2d8ff4 -> 0x2d890c, registered at boot): gives
+		// back a segment of lv1_allocate_io_segment. In lv1's order: the space 0, NO_ENTRY otherwise (first
+		// argument, 0x2d8f38); the address below 1 << 35, ILLEGAL otherwise (second, 0x2d8f4c); the address the
+		// start of a segment of the space, NO_ENTRY otherwise (second, 0x2d8974..0x2d8a48); the segment the
+		// partition's, ACCESS_VIOLATION otherwise (second, 0x2d8a64). lv1 then flushes the segment's entries of
+		// the I/O page table (0x2d5d78), takes the segment out of the segment table (0x2d8b04) and frees its
+		// number (0x2d8c84..0x2d8d6c, 0x2ca4cc), which lv1_allocate_io_segment hands out again.
+		// The segment's byte at +432, set while a release of it is under way (0x2d5de4, NO_ENTRY for a second
+		// one), and the failures of lv1's own lookups are not modelled: the model's release happens at once.
+		const u64 ioas_id = in[3];
+		const u64 ioif_addr = in[4];
+		lv1.notice("lv1_release_io_segment(ioas_id=%u, ioif_addr=0x%x)", ioas_id, ioif_addr);
+
+		if (ioas_id != 0)
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			return;
+		}
+
+		if (ioif_addr >> 35)
+		{
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			return;
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (ioif_addr & 0xfffffff || !lv1s.io_segments.contains(ioif_addr >> 28))
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			return;
+		}
+
+		const auto segment = lv1s.guest_io_segments.find(ioif_addr);
+
+		if (segment == lv1s.guest_io_segments.end())
+		{
+			// lv1's own segments and the device windows' (see allocate_device_dma_region): whose they are in
+			// lv1 has not been followed
+			fmt::throw_exception("lv1_release_io_segment(): segment 0x%x is not one the partition allocated; its owner in lv1 has not been determined", ioif_addr);
+		}
+
+		lv1s.iopte.erase(lv1s.iopte.lower_bound(ioif_addr), lv1s.iopte.lower_bound(ioif_addr + (1ull << 28)));
+		lv1s.guest_io_segments.erase(segment);
+		lv1s.io_segments.erase(ioif_addr >> 28);
+
+		ppu.gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 119:
+	{
+		// lv1_release_ioid(ioas_id, ioid) (lv1 4.93 0x2d88d4 -> 0x2d8370, registered at boot): gives back an
+		// ioid of lv1_allocate_ioid. ps2_emu does when it shuts the RSX down (0x45ae4). In lv1's order: the space
+		// 0, NO_ENTRY otherwise (first argument, 0x2d8854); the ioid at most 2047, NO_ENTRY otherwise (second,
+		// 0x2d83b0); ioid 1, and ioid 0 while the loader parameter sys.pci.share is set (0x373d60), BUSY (second,
+		// 0x2d8400..0x2d841c, 0x2d8704); the ioid one the partition holds (the owner at +48 of its object),
+		// NO_ENTRY otherwise (second, 0x2d8420..0x2d843c). lv1 then takes the ioid out of the space's table
+		// (0x2d859c..0x2d8660), clears every entry of the I/O page table that carries it, in every segment of
+		// the space (0x2d6dbc, the ioid being bits 53..63 of an entry), and frees the object, whose destructor
+		// frees the number (0x2da8e4 -> 0x2ca4cc), which lv1_allocate_ioid hands out again.
+		// The object's byte at +88, set while a release of it is under way (0x2d8580..0x2d8598, NO_ENTRY for a
+		// second one), and the failure of lv1's own allocation (0x2d7790, RESOURCE_SHORTAGE) are not modelled:
+		// the model's release happens at once.
+		const u64 ioas_id = in[3];
+		const u64 ioid = in[4];
+		lv1.notice("lv1_release_ioid(ioas_id=%u, ioid=%u)", ioas_id, ioid);
+
+		if (ioas_id != 0)
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			return;
+		}
+
+		if (ioid > 2047)
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			return;
+		}
+
+		if (ioid == 1)
+		{
+			ppu.gpr[3] = lv1_status(LV1_BUSY, 2);
+			return;
+		}
+
+		if (ioid == 0)
+		{
+			// BUSY while sys.pci.share is set, otherwise the checks of ioid 0's object
+			fmt::throw_exception("lv1_release_ioid(): ioid 0 depends on the loader parameter sys.pci.share, which has not been determined");
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+
+		// The ioids of lv1's south bridge devices belong to the partition that was current when lv1 made the
+		// devices, before the guest's (0x22de08 -> 0x2d7d54 -> 0x2d7978, the owner from [r13 - 26600])
+		if (!lv1s.guest_ioids.contains(ioid))
+		{
+			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			return;
+		}
+
+		std::erase_if(lv1s.iopte, [&](const auto& entry) { return entry.second.ioid == ioid; });
+
+		lv1s.guest_ioids.erase(ioid);
+		lv1s.ioids.erase(ioid);
+
+		ppu.gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 202:
+	{
+		// lv1_deconfigure_virtual_uart_irq() (lv1 4.93 0x2f2f64 -> 0x2f1acc): WRONG_STATE, naming no argument,
+		// without an outlet (0x2f1b34..0x2f1b40, 0x2f3094). Otherwise lv1 takes the outlet's listeners off it,
+		// takes the outlet out of the partition's table (0x2f1ba0..0x2f1c44), points its bitmap stores back at
+		// its own object (0x2f1c48) and lets the outlet go (0x2f1c6c). The last reference gone, the outlet's
+		// destructor (vtable 0x347f10, 0x2e0568 -> 0x2e01fc) disconnects it from its plug and clears the plug's
+		// status (0x2c3794). lv1's copy of the bitmap and its count stay.
+		lv1.notice("lv1_deconfigure_virtual_uart_irq()");
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (lv1s.vuart_irq_outlet == umax)
+		{
+			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE);
+			return;
+		}
+
+		const auto& outlet = lv1s.outlets.at(lv1s.vuart_irq_outlet);
+
+		if (outlet.hw_thread != umax)
+		{
+			lv1s.irq[outlet.hw_thread].plug_outlets.erase(outlet.plug);
+			set_plug_status(lv1s, outlet.hw_thread, outlet.plug, false);
+		}
+
+		lv1s.outlets.erase(lv1s.vuart_irq_outlet);
+		lv1s.vuart_irq_outlet = umax;
+		lv1s.vuart_irq_bitmap = 0;
+
 		ppu.gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 54:
-	case 106:
-	case 117:
-	case 119:
 	case 171:
 	case 173:
 	case 175:
 	case 177:
-	case 202:
 	case 211:
 	case 213:
 	case 216:
 	case 218:
 	{
-		// What ps2_emu calls to give resources back, mostly on its way out: lv1_destruct_logical_spe (54), the
-		// debug channel's close (106), lv1_release_io_segment (117), release_ioid (119), lv1_close_device (171),
-		// lv1_unmap_device_mmio_region (173), lv1_free_device_dma_region (175), lv1_unmap_device_dma_region
-		// (177), lv1_deconfigure_virtual_uart_irq (202), lv1_gpu_close (211), lv1_gpu_device_unmap (213),
-		// lv1_gpu_memory_free (216) and lv1_gpu_context_free (218). PROOF OF CONCEPT: the model keeps what was
-		// given and answers the calls as done.
-		lv1.warning("lv1 hypercall %u(0x%x, 0x%x, 0x%x, 0x%x) gives a resource back: answered as done, nothing is released", code, in[3], in[4], in[5], in[6]);
-		ppu.gpr[3] = LV1_SUCCESS;
-		return;
+		// What ps2_emu calls to give resources back: lv1_destruct_logical_spe (54, lv1 4.93 0x2fd878), lv1_close_device
+		// (171, 0x306eec), lv1_unmap_device_mmio_region (173, 0x306c10), lv1_free_device_dma_region (175,
+		// 0x306918), lv1_unmap_device_dma_region (177, 0x30660c), lv1_gpu_close (211, 0x20d4b4),
+		// lv1_gpu_device_unmap (213, 0x20d774), lv1_gpu_memory_free (216, 0x20f174) and lv1_gpu_context_free
+		// (218, 0x20fd78). ps2_emu makes them only while it takes itself down (0x3f38, 0x20c54..0x20c80), after
+		// it has asked the system manager to shut the partition down, which ends the emulation first. What lv1
+		// does for them has not been followed (lv1_destruct_logical_spe, for one, goes through a method of the
+		// logical SPE's class, 0x2fb018 -> +40 of its vtable).
+		fmt::throw_exception("lv1 hypercall %u(0x%x, 0x%x, 0x%x, 0x%x) gives a resource back: not implemented", code, in[3], in[4], in[5], in[6]);
 	}
 	case 73:
 	{
@@ -3794,6 +4355,14 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		const be_t<u64> words[4]{in[5], in[6], in[7], in[8]};
 		const std::string_view text(reinterpret_cast<const char*>(words), std::min<u64>(in[4], sizeof(words)));
 		lv1.notice("lv1_undocumented_function_107(0x%x, 0x%x): \"%s\"", in[3], in[4], text);
+		ppu.gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 106:
+	{
+		// Undocumented; a debug card call like 105 (lv1 4.93 0x312fdc), so on a retail console it returns 0
+		// and does nothing (0x313068..0x31307c). ps2_emu.elf calls it with 1 on its way out (0x3f80).
+		lv1.notice("lv1_undocumented_function_106(0x%x)", in[3]);
 		ppu.gpr[3] = LV1_SUCCESS;
 		return;
 	}
@@ -4171,6 +4740,18 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.outlets.emplace(outlet, lv1_outlet{});
 		lv1s.vuart_irq_outlet = outlet;
 		lv1s.vuart_irq_bitmap = bitmap;
+
+		// lv1 copies its bitmap into the partition's and raises the new outlet if a port's bit is set already
+		// (0x2f15fc..0x2f1620, 0x2f16f4..0x2f1708)
+		for (u32 i = 0; i < 4; i++)
+		{
+			vm::write64(static_cast<u32>(bitmap + i * 8), lv1s.vuart_irq_bits[i]);
+		}
+
+		if (lv1s.vuart_irq_count > 0)
+		{
+			raise_outlet(lv1s, lv1s.outlets.at(outlet));
+		}
 
 		lv1.notice("lv1_configure_virtual_uart_irq() -> outlet 0x%x", outlet);
 		ppu.gpr[3] = LV1_SUCCESS;
@@ -4606,15 +5187,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		if (cmd == 0x10)
 		{
 			// Command 0x10 (0x2721b8 table -> 0x272740): a data buffer of at least 8 bytes, ILLEGAL otherwise
-			// (0x272334), and no command block. lv1 clears the buffer's first 8 bytes and has the drive's ATA
-			// interface run an operation of type 2 into them (0x2624bc -> 0x268718). ps2_emu sends it for the DVD
-			// media it detected (types 16..19, 0x24646..0x246e0) and takes the first word, when it is not 0, as the
-			// disc's lead-out (0x24724..0x24734): the sectors it lets the PlayStation 2 read (0x249c0). Eight bytes
-			// that begin with the medium's size are what READ CAPACITY answers (MMC: the last block's address, then
-			// the block length, both big-endian).
-			// PROOF OF CONCEPT: the operation is taken as READ CAPACITY, put to the drive. Whether the console's
-			// drive answers the last address or the count of blocks has not been determined; a 0 left there
-			// before made ps2_emu take a lead-out of 1, refuse the PlayStation 2's first read and power off.
+			// (0x272334), and no command block. lv1 clears the buffer's first 8 bytes and has the drive run an
+			// ATAPI packet into them (0x2624bc -> 0x268718): operation code 0x25, READ CAPACITY, the other 11 bytes
+			// 0, 8 bytes in. The answer is the drive's (MMC: the last block's address, then the block length, both
+			// big-endian). ps2_emu sends it for the DVD media it detected (types 16..19, 0x24646..0x246e0) and takes
+			// the first word, when it is not 0, as the disc's lead-out (0x24724..0x24734): the sectors it lets the
+			// PlayStation 2 read (0x249c0).
 			if (databuf_size < 8 || !databuf)
 			{
 				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
@@ -4625,11 +5203,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			std::memset(capacity, 0, 8);
 
 			static constexpr u8 read_capacity[12]{0x25};
-			std::lock_guard drive_lock(lv1s.bdvd_mutex);
-			const u64 status = lv1_bdvd_packet(lv1s.bdvd, read_capacity, capacity, 8, true);
-			*free_tag = lv1_state::storage_request{true, status};
-
-			raise_storage_port(lv1s, dev_id);
+			bdvd_start(lv1s, tag, read_capacity, static_cast<u32>(databuf), 8, true);
 
 			lv1.notice("lv1_storage_send_device_command(): command 0x10 of the ATAPI device as READ CAPACITY (tag %u)", tag);
 			ppu.gpr[3] = LV1_SUCCESS;
@@ -4670,27 +5244,10 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				packet_length, blocks, block_size, proto, in_out, databuf_size);
 		}
 
-		// APPROXIMATION (lv1.md, "Approximations"): lv1 queues the command (16 entries at +0x1880) and a timer
-		// runs it on the drive; the model runs it now and the request is done when the call returns. The device's
-		// interrupt then raises the event receive port connected to it.
-		// The drive is read without lv1's lock (the tag is taken, not done, meanwhile): a read of the disc image
-		// can take tens of milliseconds, and ps2_emu's SPEs need the lock for their DMA translations; held, it
-		// starved the SPU2 SPE of the PlayStation 2's sound while a game loaded.
-		*free_tag = lv1_state::storage_request{false, 0};
-		lock.unlock();
+		// The command starts on the drive and the call returns; the drive's interrupt ends it (lv1_storage_thread)
+		bdvd_start(lv1s, tag, std::span<const u8, 12>{block, 12}, static_cast<u32>(databuf), static_cast<u32>(transfer), proto == 1 || (proto == 3 && in_out == 1));
 
-		u64 status;
-		{
-			std::lock_guard drive_lock(lv1s.bdvd_mutex);
-			status = lv1_bdvd_packet(lv1s.bdvd, {block, 12}, transfer ? vm::_ptr<u8>(static_cast<u32>(databuf)) : nullptr, static_cast<u32>(transfer), proto == 1 || (proto == 3 && in_out == 1));
-		}
-
-		lock.lock();
-		*free_tag = lv1_state::storage_request{true, status};
-
-		raise_storage_port(lv1s, dev_id);
-
-		lv1.trace("lv1_storage_send_device_command() -> tag %u, status 0x%x", tag, status);
+		lv1.trace("lv1_storage_send_device_command() -> tag %u", tag);
 		ppu.gpr[3] = LV1_SUCCESS;
 		ppu.gpr[4] = tag;
 		return;
@@ -4705,8 +5262,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// (its UFS reader for the memory card images).
 		//
 		// PROOF OF CONCEPT: the flash's region 2 reads as dev_flash, a FAT16 volume made from the emulator's
-		// /dev_flash (lv1_flash.h). The device's queue and the hardware transfer are not followed: the request
-		// is done when the call returns.
+		// /dev_flash (lv1_flash.h).
 		const u64 dev_id = in[3];
 		const u64 region_id = in[4];
 		const u64 start_sector = in[5];
@@ -4765,75 +5321,78 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			return;
 		}
 
-		if (code == 245)
+		if (dev_id != 1 && dev_id != 3)
 		{
-			// The flash and the disk have 512-byte sectors
-			const u64 size = sector_count * 512;
-			u8* dst = nullptr;
-
-			if (buffer + size <= lv1_guest_region0_size)
-			{
-				dst = vm::_ptr<u8>(static_cast<u32>(buffer));
-			}
-			else if (const auto memory = memory_address(lv1s, buffer))
-			{
-				dst = vm::_ptr<u8>(*memory);
-			}
-			else
-			{
-				fmt::throw_exception("lv1_storage_read(): the buffer at logical partition address 0x%x is not memory", buffer);
-			}
-
-			if (dev_id == 1)
-			{
-				// The flash: region 2 is dev_flash (lv1_flash.h)
-				lv1_flash_read(region_id, start_sector, sector_count, dst);
-			}
-			else if (dev_id == 3)
-			{
-				lv1_disk_read(disk_sector, sector_count, dst);
-			}
-			else
-			{
-				fmt::throw_exception("lv1_storage_read(): the regions of storage device %u have not been followed", dev_id);
-			}
+			fmt::throw_exception("lv1_storage_%s(): the regions of storage device %u have not been followed", code == 245 ? "read" : "write", dev_id);
 		}
-		else if (dev_id == 3)
-		{
-			const u64 size = sector_count * 512;
 
-			if (buffer + size <= lv1_guest_region0_size)
+		// The buffer, for 512-byte sectors of the flash or the disk
+		const u64 size = sector_count * 512;
+		u8* data = nullptr;
+
+		if (buffer + size <= lv1_guest_region0_size)
+		{
+			data = vm::_ptr<u8>(static_cast<u32>(buffer));
+		}
+		else if (const auto memory = memory_address(lv1s, buffer))
+		{
+			data = vm::_ptr<u8>(*memory);
+		}
+		else
+		{
+			fmt::throw_exception("lv1_storage_%s(): the buffer at logical partition address 0x%x is not memory", code == 245 ? "read" : "write", buffer);
+		}
+
+		// The request starts on the device and the call returns; the device's interrupt ends it (lv1_storage_thread)
+		const u64 tag = free_tag - requests.begin();
+
+		if (dev_id == 1 && code == 245)
+		{
+			// The flash: region 2 is dev_flash (lv1_flash.h)
+			storage_start(lv1s, 1, tag, [=]()
 			{
-				lv1_disk_write(disk_sector, sector_count, vm::_ptr<const u8>(static_cast<u32>(buffer)));
-			}
-			else if (const auto memory = memory_address(lv1s, buffer))
-			{
-				lv1_disk_write(disk_sector, sector_count, vm::_ptr<const u8>(*memory));
-			}
-			else
-			{
-				fmt::throw_exception("lv1_storage_write(): the buffer at logical partition address 0x%x is not memory", buffer);
-			}
+				lv1_flash_read(region_id, start_sector, sector_count, data);
+				return u64{0};
+			});
 		}
 		else if (dev_id == 1)
 		{
 			// A write to the flash: dev_flash is read-only in the model (lv1_flash.h)
-			lv1.warning("lv1_storage_write(): %u sectors to region %u of the flash dropped", sector_count, region_id);
+			storage_start(lv1s, 1, tag, [=]()
+			{
+				lv1.warning("lv1_storage_write(): %u sectors to region %u of the flash dropped", sector_count, region_id);
+				return u64{0};
+			});
+		}
+		else if (code == 245)
+		{
+			storage_start(lv1s, 3, tag, [=]()
+			{
+				lv1_disk_read(disk_sector, sector_count, data);
+				return u64{0};
+			});
+		}
+		else
+		{
+			storage_start(lv1s, 3, tag, [=]()
+			{
+				lv1_disk_write(disk_sector, sector_count, data);
+				return u64{0};
+			});
 		}
 
-		*free_tag = lv1_state::storage_request{true, 0};
-
-		raise_storage_port(lv1s, dev_id);
-
 		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = free_tag - requests.begin();
+		ppu.gpr[4] = tag;
 		return;
 	}
 	case 249:
 	{
-		// lv1_storage_get_async_status(dev_id) -> tag, status (Linux's name and arguments): a request of the
-		// device that is done, which is taken off its list. PROOF OF CONCEPT: lv1's handler has not been
-		// followed; without a finished request the model answers NO_ENTRY (ps2_emu asks again, 0xfbed8).
+		// lv1_storage_get_async_status(dev_id) -> tag, status (lv1 4.93 0x3093ac -> 0x251e9c -> the device's
+		// method +280, 0x255df8, the same for the disk, the BD drive and the flash): the device checks of
+		// check_storage_request, then, of the 16 requests (+0xaa8, 48 bytes each), the lowest-numbered one of the
+		// partition that is done, whose tag and status are returned and which is freed. Without one, a device
+		// event left for the partition as an opener (+0xa28/+0xa68, tag -1); the model's devices post none. Then
+		// NO_ENTRY (ps2_emu asks again, 0xfbed8).
 		const u64 dev_id = in[3];
 		lv1.trace("lv1_storage_get_async_status(dev_id=%u)", dev_id);
 
@@ -5110,9 +5669,11 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// The Ethernet port status (0x244cac): v1 above 2 is ILLEGAL; bit 0 link up and bit 1 full duplex from
 			// the PHY (its methods 0x38, 0x40), then the speed from its method 0x30 as bit 4, 5 or 6 for 10, 100
 			// and 1000 Mb/s, an error of that method being the call's status. The model's cable is RPCS3's network
-			// setting. With it disconnected the link is down. APPROXIMATION (lv1.md, "Approximations"): what the
-			// PHY's speed method answers with the link down has not been followed; the call succeeds with no bit
-			// set. ps2_emu only tests bit 0, and a failure takes it down the same path (0x26e98..0x26eb4).
+			// setting. With it disconnected the link is down: lv1 picks the PHY's class by the chip's id (0x3ac450:
+			// 0x35d3d0, 0x35d240, or 0x35d310 for a switch); each one's link, duplex and speed start at 0
+			// (0x241340, 0x23e7a0, 0x2401f8) and only a link coming up sets them, a link going down clears them
+			// (0x241264, 0x23e790). The speed method then succeeds with speed 0 (0x24115c, 0x23e644, 0x23fef0),
+			// which is no bit (0x244d64..0x244d7c): the call succeeds with no bit set.
 			if (in[6] > 2)
 			{
 				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
@@ -5189,6 +5750,10 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// the partition (0x20be10) and succeeds. sys.boot.gos above 3 would make it ILLEGAL (0x20e964); ==3
 		// only sets a flag (0x20ec90) that later calls check.
 		lv1.notice("lv1_gpu_open(arg=0x%x)", in[3]);
+
+		// The thread of the RSX's video input (lv1_video_in_frame)
+		g_fxo->need<lv1_video_in>();
+		g_fxo->need<named_thread<lv1_video_in_thread>>();
 
 		std::lock_guard lock(lv1s.mutex);
 
@@ -5360,6 +5925,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		std::fill(bitmap.begin() + first, bitmap.begin() + first + units, true);
 		lv1s.gpu_memory_slots[0] = true;
+		lv1s.gpu_memory_size = size;
+		lv1s.gpu_memory_tiles = in[6];
 
 		const u64 handle = 0 ^ 0x5a5a5a5a;
 		const u64 lpar_addr = lv1s.gpu_local_memory_lpar + (first << 20);
@@ -5435,62 +6002,115 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		return;
 	}
 	case 221:
-	case 222:
 	{
-		// lv1_gpu_context_iomap(context_handle, bus_addr, lpar_addr, size, flags) (221, Linux's name and
-		// arguments): partition memory becomes reachable by the RSX at an offset of the context's I/O address
-		// space. 222, which Linux does not name, takes the handle, the offset and the size and undoes it
-		// (ps2_emu.elf: "rsx_context_iounmap"). PROOF OF CONCEPT: lv1's handlers have not been followed; both
-		// are served by the emulator's RSX the way it serves the GameOS's sys_rsx_context_iomap.
+		// lv1_gpu_context_iomap(context_handle, io, lpar_addr, size, flags) (lv1 4.93 0x20d060, Linux's name and
+		// arguments): partition memory becomes reachable by the RSX at an offset of the context's I/O space.
+		// lv1's flag 0x363f08 (sys.boot.gos == 3, see lv1_gpu_device_map) is clear, so: the context the handle
+		// names among the device's three (0x20d330..0x20d368), ILLEGAL otherwise; then the context's method
+		// 0x213998: the size, the offset and the address whole numbers of the context's I/O page (+72, 1 MB for a
+		// context made with flags 0, 0x214efc) and the end within its I/O space (+64, 256 MB, 0x214c80), ILLEGAL
+		// otherwise; flags 0 taken as 0xe000000000000000; then each page put in the I/O page table for ioid 1, the
+		// RSX's, at the context's I/O segment (+48: 0x80000000 + channel << 28, see lv1_gpu_context_allocate)
+		// through lv1's put_iopte (0x2d7e9c), whose failure is ILLEGAL and leaves the pages before it mapped.
+		// The RSX then reads and writes that memory: the emulator's RSX through its I/O map.
 		const u64 context_handle = in[3];
 		const u64 io = in[4];
-		const u64 lpar_addr = code == 221 ? in[5] : 0;
-		const u64 size = code == 221 ? in[6] : in[5];
-		const u64 flags = code == 221 ? in[7] : 0;
-		lv1.notice("lv1_gpu_context_io%smap(context=0x%x, io=0x%x, lpar_addr=0x%x, size=0x%x, flags=0x%x)", code == 221 ? "" : "un", context_handle, io, lpar_addr, size, flags);
+		const u64 lpar_addr = in[5];
+		const u64 size = in[6];
+		const u64 flags = in[7] ? in[7] : 0xe000000000000000;
+		lv1.notice("lv1_gpu_context_iomap(context=0x%x, io=0x%x, lpar_addr=0x%x, size=0x%x, flags=0x%x)", context_handle, io, lpar_addr, size, in[7]);
 
-		u32 context_id = 0;
-		u64 ea = 0;
+		constexpr u64 io_page = 0x100000;
+		constexpr u64 io_space = 0x10000000;
+		constexpr u64 io_segment = 0x80000000;
 
+		std::unique_lock lock(lv1s.mutex);
+
+		if (!lv1s.gpu_context_allocated || context_handle != (0 ^ 0x55555555))
 		{
-			reader_lock lock(lv1s.mutex);
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			return;
+		}
 
-			if (!lv1s.gpu_context_allocated || context_handle != (0 ^ 0x55555555))
+		if (size % io_page || io % io_page || lpar_addr % io_page || io + size > io_space)
+		{
+			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			return;
+		}
+
+		// put_iopte's checks of the address and the flags (see lv1_put_iopte)
+		u64 mapped = 0;
+
+		while (mapped < size && !(flags & 0x07fffffffffff000) && lpar_page_owned(lv1s, lpar_addr + mapped, io_page))
+		{
+			for (u64 i = 0; i < io_page; i += 0x1000)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
-				return;
+				lv1s.iopte[io_segment + io + mapped + i] = {lpar_addr + mapped + i, 1};
 			}
 
-			context_id = lv1s.gpu_context_id;
+			mapped += io_page;
+		}
 
-			if (code == 221)
+		const u32 context_id = lv1s.gpu_context_id;
+		std::optional<u64> memory{0};
+
+		if (mapped)
+		{
+			if (lpar_addr + mapped <= lv1_guest_region0_size)
 			{
-				if (lpar_addr + size <= lv1_guest_region0_size)
-				{
-					ea = lpar_addr;
-				}
-				else if (const auto memory = memory_address(lv1s, lpar_addr))
-				{
-					ea = *memory;
-				}
-				else
-				{
-					fmt::throw_exception("lv1_gpu_context_iomap(): logical partition address 0x%x is not memory", lpar_addr);
-				}
+				memory = lpar_addr;
+			}
+			else if (const auto found = memory_address(lv1s, lpar_addr))
+			{
+				memory = *found;
+			}
+			else
+			{
+				memory.reset();
 			}
 		}
 
-		ppu.gpr[3] = lv1_status(static_cast<lv1_result>(code == 221 ? lv1_gpu_iomap(ppu, context_id, io, ea, size, flags) : lv1_gpu_iounmap(ppu, context_id, io, size)));
+		lock.unlock();
+
+		if (!memory)
+		{
+			fmt::throw_exception("lv1_gpu_context_iomap(): the RSX reading partition memory at 0x%x outside the memory from address 0 is not implemented", lpar_addr);
+		}
+
+		if (mapped && lv1_gpu_iomap(ppu, context_id, io, *memory, mapped, flags) != LV1_SUCCESS)
+		{
+			fmt::throw_exception("lv1_gpu_context_iomap(): the emulator's RSX did not map 0x%x bytes at I/O offset 0x%x", mapped, io);
+		}
+
+		ppu.gpr[3] = mapped == size ? LV1_SUCCESS : lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+		return;
+	}
+	case 222:
+	{
+		// The call Linux does not name and ps2_emu.elf calls "rsx_context_iounmap" (lv1 4.93 0x20ced4): with lv1's
+		// flag 0x363f08 clear it takes the RSX driver's lock, leaves it and succeeds; it maps nothing back.
+		lv1.notice("lv1 hypercall 222(0x%x, 0x%x, 0x%x)", in[3], in[4], in[5]);
+		ppu.gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 225:
 	{
-		// lv1_gpu_context_attribute(context_handle, operation_code, p1, p2, p3, p4) (Linux's name and
-		// arguments): the operations libgcm sends are the packages of the GameOS's sys_rsx_context_attribute
-		// (FIFO set-up 0x1, display mode 0x100, flip 0x102, display buffers 0x104, ...). PROOF OF CONCEPT: served
-		// by the emulator's RSX.
+		// lv1_gpu_context_attribute(context_handle, operation, p1, p2, p3, p4) (lv1 4.93 0x210acc, Linux's name and
+		// arguments): the context the handle names among the device's (0x210d9c..0x210dd0), ILLEGAL otherwise,
+		// then the operation. The ones ps2_emu sends, each a hardware change of the RSX that the emulator's RSX
+		// makes as it does for the GameOS's sys_rsx_context_attribute, which passes the same operations on:
+		// - 0x1 (0x211544 -> 0x2152d0): the FIFO's get and put (p1, p2); always succeeds;
+		// - 0x101 (0x2111d0 -> 0x223510): head p1's display sync, p2 1 to 4; ILLEGAL for a head above 1 or another p2;
+		// - 0x104 (0x211120 -> 0x213cc4): display buffer p1 (p2: width << 32 | height, p3: pitch << 32 | offset);
+		//   always succeeds;
+		// - 0x300 (0x211278 -> 0x216260): tile p1 of the context's memory object (p2: bank and region,
+		//   p3: pitch and format); ILLEGAL for a region outside the object (p2 bits 48..62 << 16 against its size)
+		//   or a tile past the object's tile slots (the fourth argument of lv1_gpu_memory_allocate).
+		// Other operations have not been followed and stop.
 		const u64 context_handle = in[3];
-		lv1.trace("lv1_gpu_context_attribute(context=0x%x, operation=0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", context_handle, in[4], in[5], in[6], in[7], in[8]);
+		const u32 operation = static_cast<u32>(in[4]);
+		const u64 p1 = in[5], p2 = in[6], p3 = in[7], p4 = in[8];
+		lv1.trace("lv1_gpu_context_attribute(context=0x%x, operation=0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", context_handle, operation, p1, p2, p3, p4);
 
 		u32 context_id = 0;
 
@@ -5504,16 +6124,114 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			}
 
 			context_id = lv1s.gpu_context_id;
+
+			switch (operation)
+			{
+			case 0x1:
+			case 0x104:
+				break;
+			case 0x101:
+			{
+				if (static_cast<u32>(p1) > 1 || static_cast<u32>(p2) - 1 > 3)
+				{
+					ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+					return;
+				}
+
+				break;
+			}
+			case 0x300:
+			{
+				// 0x216260 with p2's high word (0x211288): a negative one, and a negative p3 high word, take paths that
+				// have not been followed (0x216620, 0x216698); the compression field of p3 (bits 26..29 of its low
+				// word) in 0x1d80 another (0x216628)
+				const u32 bank = static_cast<u32>(p2 >> 32);
+				const u32 format = static_cast<u32>(p3);
+
+				if (static_cast<s32>(bank) < 0 || static_cast<s32>(p3 >> 32) < 0 || ((format >> 26 & 0xf) <= 12 && (0x1d80 >> (format >> 26 & 0xf) & 1)))
+				{
+					fmt::throw_exception("lv1_gpu_context_attribute(0x300, 0x%x, 0x%x, 0x%x): this tile set-up has not been followed", p1, p2, p3);
+				}
+
+				if (u64{(bank >> 16) & 0x7fff} << 16 >= lv1s.gpu_memory_size || static_cast<u32>(p1) >= lv1s.gpu_memory_tiles)
+				{
+					ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+					return;
+				}
+
+				break;
+			}
+			default:
+				fmt::throw_exception("lv1_gpu_context_attribute(): operation 0x%x has not been followed", operation);
+			}
 		}
 
-		ppu.gpr[3] = lv1_status(static_cast<lv1_result>(lv1_gpu_context_attribute(ppu, context_id, static_cast<u32>(in[4]), in[5], in[6], in[7], in[8])));
+		if (lv1_gpu_context_attribute(ppu, context_id, operation, p1, p2, p3, p4) != LV1_SUCCESS)
+		{
+			fmt::throw_exception("lv1_gpu_context_attribute(): the emulator's RSX did not take operation 0x%x (0x%x, 0x%x, 0x%x)", operation, p1, p2, p3);
+		}
+
+		ppu.gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 228:
 	{
-		// lv1_gpu_attribute(p1, p2, p3) (Linux's name and arguments). PROOF OF CONCEPT: the attributes ps2_emu
-		// sets have not been followed (the emulator's sys_rsx_attribute does nothing with them either).
-		lv1.warning("lv1_gpu_attribute(0x%x, 0x%x, 0x%x, 0x%x, 0x%x) is answered as done", in[3], in[4], in[5], in[6], in[7]);
+		// lv1_gpu_attribute(attribute, p1, p2) (lv1 4.93 0x21027c, Linux's name and arguments). With lv1's flag
+		// 0x363f08 clear, by attribute (0x210500..):
+		// - 1 (0x210538 -> 0x223b54): head p1's value p2 at +44 of the display object, ILLEGAL for a head or a value
+		//   above 1; lv1 reads it when it sets the display sync;
+		// - 3 (0x2109e4 -> 0x223750): the display object's byte at +82, and with 0 the display sync of both heads set
+		//   again; always succeeds;
+		// - 0x100 (0x210878 -> 0x2191dc, the method +120 of the device's object at +16): RSX register 0x88280 + 4 * p1
+		//   takes p2, for p1 in the mask 0xc00001c1, NOT_IMPLEMENTED otherwise. ps2_emu sets 7 and 8 for the audio
+		//   block's signal unit (see lv1_audio_out) and does not look at the result.
+		//   A p2 whose low 11 bits are not 1 is ILLEGAL for a partition whose object has the byte at +153 set
+		//   (0x219200), which only hypercall 136 sets (0x29ae4c -> 0x30504c, by partition id) after the
+		//   constructor clears it (0x2ccb0c); ps2_emu does not make that call, so the byte is clear.
+		// Other attributes have not been followed and stop.
+		const u64 attribute = in[3], p1 = in[4], p2 = in[5];
+		lv1.notice("lv1_gpu_attribute(0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", attribute, p1, p2, in[6], in[7]);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (!lv1s.gpu_opened)
+		{
+			fmt::throw_exception("lv1_gpu_attribute(): the RSX has not been opened");
+		}
+
+		switch (attribute)
+		{
+		case 1:
+		{
+			if (static_cast<u32>(p1) > 1 || static_cast<u32>(p2) > 1)
+			{
+				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				return;
+			}
+
+			lv1s.gpu_head_attribute[static_cast<u32>(p1)] = static_cast<u32>(p2);
+			break;
+		}
+		case 3:
+		{
+			lv1s.gpu_display_flag = p1 != 0;
+			break;
+		}
+		case 0x100:
+		{
+			if (p1 > 31 || !((0xc00001c1u >> p1) & 1))
+			{
+				ppu.gpr[3] = lv1_status(LV1_NOT_IMPLEMENTED);
+				return;
+			}
+
+			rsx_register_store(lv1s, 0x88280 + 4 * p1, static_cast<u32>(p2));
+			break;
+		}
+		default:
+			fmt::throw_exception("lv1_gpu_attribute(0x%x, 0x%x, 0x%x) has not been followed", attribute, p1, p2);
+		}
+
 		ppu.gpr[3] = LV1_SUCCESS;
 		return;
 	}
@@ -5683,6 +6401,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 
 		lv1s.ioids.emplace(ioid);
+		lv1s.guest_ioids.emplace(ioid);
 
 		lv1.notice("lv1_allocate_ioid() -> ioid %u", ioid);
 		ppu.gpr[3] = LV1_SUCCESS;

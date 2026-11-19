@@ -66,13 +66,6 @@ s64 lv1_gpu_iomap(cpu_thread& cpu, u32 context_id, u64 io, u64 ea, u64 size, u64
 	return ok ? LV1_SUCCESS : LV1_ILLEGAL_PARAMETER_VALUE;
 }
 
-s64 lv1_gpu_iounmap(cpu_thread& cpu, u32 context_id, u64 io, u64 size)
-{
-	const bool ok = sys_rsx_context_iounmap(cpu, context_id, io, size) == CELL_OK;
-	cpu.check_state();
-	return ok ? LV1_SUCCESS : LV1_ILLEGAL_PARAMETER_VALUE;
-}
-
 s64 lv1_gpu_context_attribute(cpu_thread& cpu, u32 context_id, u32 operation, u64 p1, u64 p2, u64 p3, u64 p4)
 {
 	const bool ok = sys_rsx_context_attribute(context_id, operation, p1, p2, p3, p4) == CELL_OK;
