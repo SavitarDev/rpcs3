@@ -420,6 +420,9 @@
     <ClCompile Include="Emu\Cell\lv1\lv1_iso9660.cpp">
       <Filter>Emu\Cell\lv1</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\Cell\lv1\lv1_ufs2.cpp">
+      <Filter>Emu\Cell\lv1</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\Cell\lv1\lv1_disk.cpp">
       <Filter>Emu\Cell\lv1</Filter>
     </ClCompile>
@@ -1924,6 +1927,9 @@
       <Filter>Emu\Cell\lv1</Filter>
     </ClInclude>
     <ClInclude Include="Emu\Cell\lv1\lv1_iso9660.h">
+      <Filter>Emu\Cell\lv1</Filter>
+    </ClInclude>
+    <ClInclude Include="Emu\Cell\lv1\lv1_ufs2.h">
       <Filter>Emu\Cell\lv1</Filter>
     </ClInclude>
     <ClInclude Include="Emu\Cell\lv1\lv1_disk.h">

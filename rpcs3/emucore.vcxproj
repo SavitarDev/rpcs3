@@ -350,6 +350,7 @@
     <ClCompile Include="Emu\Cell\lv1\lv1_usb.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_bdvd.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_iso9660.cpp" />
+    <ClCompile Include="Emu\Cell\lv1\lv1_ufs2.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_disk.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_flash.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_usb_ds3.cpp" />
@@ -977,6 +978,7 @@
     <ClInclude Include="Emu\Cell\lv1\lv1_usb.h" />
     <ClInclude Include="Emu\Cell\lv1\lv1_bdvd.h" />
     <ClInclude Include="Emu\Cell\lv1\lv1_iso9660.h" />
+    <ClInclude Include="Emu\Cell\lv1\lv1_ufs2.h" />
     <ClInclude Include="Emu\Cell\lv1\lv1_disk.h" />
     <ClInclude Include="Emu\Cell\lv1\lv1_flash.h" />
     <ClInclude Include="Emu\Cell\lv1\lv1_gpu.h" />

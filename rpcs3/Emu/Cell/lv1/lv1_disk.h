@@ -17,12 +17,11 @@
 // and lv1_storage_write check the request (0x254fb8, 0x254cb4) and the partition's access (0x25b5ac), add the
 // region's start and queue the sectors for the device.
 //
-// The model's disk is a file of the host, "Disk Image" of the PS2 Emulator settings: the sectors of the disk
-// in order, as lv1 delivers them to a partition. On the console the sectors are enciphered on the medium with
-// keys of the console and lv1 deciphers them on the way; the image holds them deciphered, and the cipher is not
-// part of the model. Nothing in the image is interpreted but the region table: ps2_emu reads region 1 with its
-// own UFS2 code and finds the memory card images of /savedata/vmc in it (0x43dc8). Without an image the disk
-// is one with no region table.
+// The model's disk holds what a console's holds where ps2_emu looks: a region table, and in region 1 the GameOS's
+// file system, which is the emulator's /dev_hdd0 (lv1_ufs2.h). On the console the sectors are enciphered on the
+// medium with keys of the console and lv1 deciphers them on the way; the model's are plain, as lv1 hands them to
+// a partition, and the cipher is not part of the model. ps2_emu reads region 1 with its own UFS2 code: its boot
+// parameters and the memory card images of /savedata/vmc are files of /dev_hdd0 (0x20368, 0x43dc8).
 
 // The request of lv1_storage_read (write = false) or lv1_storage_write on the disk for a partition with that
 // LAID: lv1's status, and with LV1_SUCCESS the first sector of the device the request names

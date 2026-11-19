@@ -376,7 +376,6 @@ struct cfg_root : cfg::node
 		cfg::_enum<ps2_cpu_core_type> vu_core{ this, "VU Core", ps2_cpu_core_type::recompiler };
 		cfg::_enum<ps2_gs_renderer_type> gs_renderer{ this, "GS Renderer", ps2_gs_renderer_type::software };
 		cfg::_enum<ps2_cpu_core_type> iop_core{ this, "IOP Core", ps2_cpu_core_type::recompiler }; // ps2_emu's own IOP interpreter (PPE code): interpreted, or compiled with LLVM
-		cfg::string disk_image{ this, "Disk Image", "" }; // The host file that holds the sectors of the PS3's hard disk (lv1_disk.h)
 	} ps2_emu{this};
 
 	struct node_misc : cfg::node

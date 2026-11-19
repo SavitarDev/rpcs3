@@ -1,8 +1,9 @@
 #include "stdafx.h"
 #include "lv1_disk.h"
+#include "lv1_ufs2.h"
 
 #include "Emu/IdManager.h"
-#include "Emu/system_config.h"
+#include "Emu/VFS.h"
 #include "Utilities/File.h"
 
 #include <array>
@@ -18,6 +19,15 @@ namespace
 	// The LAID lv1 gives region 0 to (0x25af9c), and the one of the PS2 partition, which 0x25b77c names
 	constexpr u64 laid_region0 = 0x1070000001000001;
 	constexpr u64 laid_ps2 = 0x1020000003000001;
+
+	// The GameOS's LAID, the other one a disk opens for (0x2545a4)
+	constexpr u64 laid_gameos = 0x1070000002000001;
+
+	// The model's disk: the region table in its first 4096 bytes, then region 1, the GameOS's file system
+	constexpr u64 region1_start = 0x1000 / 512;
+
+	// Room left free on the GameOS's file system
+	constexpr u64 free_bytes = 1ull << 30;
 
 	// What the ATA disk's class answers (vtable 0x35e1c8): its type (+296, 0x26d9d0) and its place on the ATA
 	// controller (+312, 0x26dbb4: port * 2 + drive). The disk is the master of port 1 (see the repository's
@@ -47,11 +57,43 @@ namespace
 	struct disk_state
 	{
 		std::mutex mutex;
-		fs::file image;
+		std::unique_ptr<lv1_ufs2_volume> volume;
+		std::array<u8, 0x1000> table{};
 		u64 sectors = 0;
 		u64 table_word = 0;
 		std::vector<region> regions;
 		bool probed = false;
+
+		// The disk the model has: a region table (the layout lv1 reads below, struct disklabel of the Linux PS3
+		// patches) with one region, the GameOS's, holding /dev_hdd0 as a UFS2 file system (lv1_ufs2.h). Its
+		// access list names the GameOS, with read and write rights; the PS2 partition has no entry of its own,
+		// which lv1 allows it for region 1 of this disk (see access()).
+		void make()
+		{
+			const std::string root = vfs::get("/dev_hdd0");
+
+			if (root.empty())
+			{
+				fmt::throw_exception("lv1: /dev_hdd0 has no host directory; the disk has nothing to hold");
+			}
+
+			volume = std::make_unique<lv1_ufs2_volume>(root, free_bytes);
+			sectors = region1_start + volume->sectors();
+
+			const auto put = [&](u32 offset, u64 value)
+			{
+				write_to_ptr_unsafe<be_t<u64>>(table.data(), offset, value);
+			};
+
+			put(0x10, 0x0face0ff);
+			put(0x18, 0xdeadface);
+			put(0x20, 3); // a table of regions: above 2 (0x25ba98)
+			put(0x28, 2); // 1 or 2 (0x25bdac)
+			put(0x30, region1_start);
+			put(0x38, volume->sectors());
+			put(0x40, laid_gameos);
+			put(0x48, 3);
+		}
 
 		// What lv1 does when it probes the disk: region 0, then the table (0x25aed0, 0x25b858)
 		void probe()
@@ -61,34 +103,8 @@ namespace
 				return;
 			}
 
-			const std::string path = g_cfg.ps2_emu.disk_image.to_string();
-
-			if (path.empty())
-			{
-				lv1_disk.notice("No disk image is set: the disk has no region table");
-				return;
-			}
-
-			if (!image.open(path, fs::read + fs::write))
-			{
-				fmt::throw_exception("lv1: the disk image '%s' could not be opened for reading and writing (%s)", path, fs::g_tls_error);
-			}
-
-			if (image.size() % sector_size || image.size() < 0x1000)
-			{
-				fmt::throw_exception("lv1: the disk image '%s' (0x%x bytes) is not a whole number of 512-byte sectors that holds a region table", path, image.size());
-			}
-
-			sectors = image.size() / sector_size;
+			make();
 			regions.push_back({0, sectors, {{{laid_region0, 3}}}});
-
-			std::array<u8, 0x1000> table{};
-			image.seek(0);
-
-			if (image.read(table.data(), table.size()) != table.size())
-			{
-				fmt::throw_exception("lv1: the disk image '%s' could not be read", path);
-			}
 
 			const auto word = [&](u32 offset) -> u64
 			{
@@ -100,7 +116,7 @@ namespace
 			// tables: none of the three has been followed
 			if (word(0x10) != 0x0face0ff || word(0x18) != 0xdeadface || word(0x20) <= 2)
 			{
-				fmt::throw_exception("lv1: the disk image '%s' has no region table of the kind followed at sector 0 (0x%x, 0x%x, version %u)", path, word(0x10), word(0x18), word(0x20));
+				fmt::throw_exception("lv1: the disk has no region table of the kind followed at sector 0 (0x%x, 0x%x, version %u)", word(0x10), word(0x18), word(0x20));
 			}
 
 			table_word = word(0x28);
@@ -125,8 +141,6 @@ namespace
 					regions.push_back(r);
 				}
 			}
-
-			lv1_disk.success("Disk image '%s': 0x%x sectors, %u regions", path, sectors, regions.size());
 
 			for (const region& r : regions)
 			{
@@ -276,11 +290,18 @@ void lv1_disk_read(u64 device_sector, u64 count, u8* out)
 	auto& disk = g_fxo->get<disk_state>();
 	std::lock_guard lock(disk.mutex);
 
-	disk.image.seek(device_sector * sector_size);
-
-	if (disk.image.read(out, count * sector_size) != count * sector_size)
+	for (u64 s = device_sector; s < device_sector + count; s++)
 	{
-		fmt::throw_exception("lv1: reading 0x%x sectors at 0x%x of the disk image failed (%s)", count, device_sector, fs::g_tls_error);
+		u8* const dst = out + (s - device_sector) * sector_size;
+
+		if (s < region1_start)
+		{
+			std::memcpy(dst, disk.table.data() + s * sector_size, sector_size);
+			continue;
+		}
+
+		disk.volume->read(s - region1_start, device_sector + count - s, dst);
+		break;
 	}
 }
 
@@ -289,10 +310,10 @@ void lv1_disk_write(u64 device_sector, u64 count, const u8* in)
 	auto& disk = g_fxo->get<disk_state>();
 	std::lock_guard lock(disk.mutex);
 
-	disk.image.seek(device_sector * sector_size);
-
-	if (disk.image.write(in, count * sector_size) != count * sector_size)
+	if (device_sector < region1_start)
 	{
-		fmt::throw_exception("lv1: writing 0x%x sectors at 0x%x of the disk image failed (%s)", count, device_sector, fs::g_tls_error);
+		fmt::throw_exception("lv1: a write to the disk's region table (sector 0x%x) is not implemented", device_sector);
 	}
+
+	disk.volume->write(device_sector - region1_start, count, in);
 }

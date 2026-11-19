@@ -204,6 +204,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/lv1/lv1_bdvd.cpp
     Cell/lv1/lv1_iso9660.cpp
     Cell/lv1/lv1_disk.cpp
+    Cell/lv1/lv1_ufs2.cpp
     Cell/lv1/lv1_flash.cpp
     Cell/lv1/lv1_usb_ds3.cpp
     Cell/lv1/lv1_usb_bt.cpp
