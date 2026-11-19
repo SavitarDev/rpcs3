@@ -219,8 +219,8 @@ the first value only (0x1dd14, 0x1dd90).
   or 24. The logical partition address comes from the partition's allocator (0x2cec78), which hands out
   `(class << 42) | (n << class)` with class the rounded-up log2 of the size and n a counter; psdevwiki's
   `allocate_memory` example (a 4 KB region at 0x30000001f000) has exactly this form.
-- The debug card calls (105 to 112, 124 to 126, 135, 136, 231; 0x312714 for 105) return 0 and do nothing
-  on a retail console, which has no `sys.dbgcard.dgbe` repository node.
+- The debug card calls (105 to 112, 124 to 126, 135, 136, 231; 0x312714 for 105, 0x312fdc for 106) return 0
+  and do nothing on a retail console, which has no `sys.dbgcard.dgbe` repository node.
 - `construct_io_irq_outlet` (0x2c0604): interrupt ids up to 0x3f, one outlet per interrupt.
 - `allocate_device_dma_region` (0x306a6c, 0x236f88, 0x23d4c4) and `map_device_dma_region` (0x306770): the
   argument checks and the six DMA windows of a USB controller follow lv1.
@@ -270,7 +270,7 @@ base 0 (the default of the type table at 0x22d244). The device's ioid is device 
 when it creates device 6 (0x22ddf8..0x22de70, the only device that does not draw one from the pool). Flags
 other than 0 are UNSUPPORTED for a device outside bus 1 (0x237010).
 
-## I/O address spaces: 116, 118
+## I/O address spaces: 15, 116, 117, 118, 119
 
 - `allocate_ioid(ioas_id)` (0x2d7de8): lv1 creates one I/O address space, 0 (0x2d945c); any other id has no
   entry. The ioid is the lowest free one (0x2d7a14). The space reserves 0 and 1 (0x2d91e4..0x2d92b0) and
@@ -283,6 +283,45 @@ other than 0 are UNSUPPORTED for a device outside bus 1 (0x237010).
   and at most 256 MB, the page 12, 16, 20 or 24 (0x2b9db0). lv1 takes the lowest free segment of the space
   (0x2ca258) and gives it back as BUSY if it is above 7 (0x2d960c, 0x2d9bd4); the address is segment << 28.
   The same segment table holds the device windows' segments (the USB regions above).
+- `put_iopte(ioas_id, ioif_addr, lpar_addr, ioid, flags)` (0x2d8328 -> 0x2d7e9c): an entry of the space's I/O
+  page table. ps2_emu's `spu2_rsx_audio_init` puts 0x5a00 bytes of the partition behind the segment the RSX's
+  audio block reads, 4 KB at a time, with flags 0xc000000000000800 (0x407d8..0x40834). In lv1's order:
+  - the space 0, NO_ENTRY otherwise (first argument); the address below 1 << 35, ILLEGAL otherwise (second);
+    the ioid at most 2047, ILLEGAL otherwise (fourth); flag bits 12 to 58 clear, ILLEGAL otherwise (fifth)
+    (0x2d7ee8..0x2d7f34);
+  - the ioid one the partition holds (the owner at +48 of the ioid's object), ACCESS_VIOLATION otherwise
+    (fourth), with three exceptions (0x2d8040..0x2d80a8): ioid 1, ioid 0 while the loader parameter
+    `sys.pci.share` is set (0x373d60, 0x2d93dc), and any ioid for a partition whose object has the byte at
+    +152 set. That byte is clear for the PS2 partition: lv1 stores to it only in the partition's constructor
+    (0x2ccb1c, 0) and when it makes its own system partition at boot (0x3b0188, 1). Whether `sys.pci.share`
+    is set has not been determined, so ioid 0 stops; another ioid the partition does not hold is
+    ACCESS_VIOLATION;
+  - the segment (the address >> 28) one the partition allocated, NO_ENTRY otherwise (second)
+    (0x2d80c0..0x2d8198);
+  - then 0x2d6248: the partition address aligned to the segment's page and the offset below the segment's size,
+    ILLEGAL otherwise (second). With the two top flag bits (the page protection) clear the entry is taken out;
+    otherwise the partition address has to lie in the partition's memory (0x2d58b4 -> 0x2ce74c, NO_ENTRY
+    otherwise, second) and the entry (the page's real address, the ioid and the flags) replaces the one there.
+
+  Not modelled: the segment's byte at +432 (INTERNAL_ERROR while set, 0x2d6310) and the failures of lv1's own
+  allocations on the way. The model keeps the entries by 4 KB pages, for the audio block's DMA.
+- `release_io_segment(ioas_id, ioif_addr)` (0x2d8ff4 -> 0x2d890c): the space 0, NO_ENTRY otherwise (first
+  argument); the address below 1 << 35, ILLEGAL otherwise (second); the address the start of a segment of the
+  space, NO_ENTRY otherwise (second); the segment the partition's, ACCESS_VIOLATION otherwise (second). lv1 then
+  flushes the segment's entries of the I/O page table (0x2d5d78), takes the segment out of the segment table
+  (0x2d8b04) and frees its number (0x2ca4cc), which `allocate_io_segment` hands out again. A segment that is
+  not one the partition allocated stops: whose lv1's own segments and the device windows' are has not been
+  followed. The segment's byte at +432 (set while a release of it is under way, NO_ENTRY for a second one) is
+  not modelled; the model's release happens at once.
+- `release_ioid(ioas_id, ioid)` (0x2d88d4 -> 0x2d8370): the space 0, NO_ENTRY otherwise (first argument); the
+  ioid at most 2047, NO_ENTRY otherwise (second); ioid 1, and ioid 0 while `sys.pci.share` is set, BUSY
+  (second, 0x2d8704); the ioid one the partition holds, NO_ENTRY otherwise (second). The ioids of lv1's south
+  bridge devices belong to the partition that was current when lv1 made them (0x22de08 -> 0x2d7d54 ->
+  0x2d7978), not to the guest. lv1 then takes the ioid out of the space's table, clears every entry of the I/O
+  page table that carries it, in every segment of the space (0x2d6dbc, the ioid being bits 53..63 of an
+  entry), and frees the object, whose destructor frees the number (0x2da8e4 -> 0x2ca4cc). ioid 0 stops, since
+  `sys.pci.share` has not been determined. ps2_emu releases its two segments and its ioid when it shuts the
+  RSX down (0x45ab0..0x45b98).
 
 Segments in use when the guest starts:
 
@@ -329,7 +368,7 @@ So ps2_emu's two `allocate_io_segment` calls (128 MB, 4 KB pages) get 0x20000000
   otherwise) and `map_device_mmio_region` uses the same generic path as the south bridge's devices
   (0x228bec), refusing device 0 only on bus 1.
 
-## RSX: 210, 212, 214, 217
+## RSX: 210, 212, 214, 217, 221, 222, 225, 228
 
 lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the partition can see it.
 
@@ -367,6 +406,26 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
   and `write_htab_entry` answers the four pages beyond with ACCESS_VIOLATION, as lv1 does for any page past
   its region (0x2d2510: slot by the address's class, offset below the region size; error 0x997997d2b58e3c01
   -> 0xfffffffb at 0x2ed5fc).
+- `gpu_context_iomap(handle, io, lpar, size, flags)` (221, 0x20d060 -> 0x213998): the context by handle
+  (ILLEGAL); size, io and lpar whole numbers of the context's I/O page (+72: 1 MB with flags 0, 0x214efc) and
+  io + size within its I/O space (+64: 256 MB, 0x214c80), ILLEGAL otherwise; flags 0 become
+  0xe000000000000000; each page goes into the I/O page table for ioid 1 at the context's segment through
+  `put_iopte` (0x2d7e9c), a failure ILLEGAL with the pages before it left mapped.
+- 222 (0x20ced4, ps2_emu's "rsx_context_iounmap"): takes and leaves the driver's lock and succeeds.
+- `gpu_context_attribute(handle, op, p1..p4)` (225, 0x210acc): the context by handle (ILLEGAL), then the
+  operation. Followed are the ones ps2_emu sends: 0x1 the FIFO's get and put (0x2152d0, always succeeds),
+  0x101 a head's display sync (0x223510: head above 1 or p2 outside 1..4 ILLEGAL), 0x104 a display buffer
+  (0x213cc4, always succeeds), 0x300 a tile (0x216260: a region outside the memory object or a tile past
+  its tile slots, the fourth argument of `gpu_memory_allocate`, ILLEGAL). Their hardware changes are made by
+  the emulator's RSX (`lv1_gpu.cpp`); other operations stop.
+- `gpu_attribute(attr, p1, p2)` (228, 0x21027c): 1 a head's value at +44 of the display object (head or
+  value above 1 ILLEGAL, 0x223b54); 3 the display object's byte at +82, which with 0 sets both heads' sync
+  again (0x223750, always succeeds); 0x100 RSX register 0x88280 + 4 * p1 = p2 for p1 in the mask 0xc00001c1,
+  NOT_IMPLEMENTED otherwise (0x2191dc, the method +120 of the device's object at +16); a p2 whose low 11 bits
+  are not 1 would be ILLEGAL for a partition with the byte at +153 of its object set, which only hypercall 136
+  sets (0x29ae4c -> 0x30504c, a partition by id) after the constructor clears it (0x2ccb0c), and ps2_emu does
+  not make that call. Other attributes stop.
+- All four first look at lv1's flag 0x363f08 (`sys.boot.gos` == 3), which is clear (see `gpu_device_map`).
 
 ## Logical SPEs: 57, 207, 78, 61
 
@@ -394,13 +453,23 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
 - `set_spe_interrupt_mask(spe_id, class, mask)` (0x2fe340): same checks; the mask keeps the class's bits
   (table 0x329a98: class 0 all but bits 3 and 32) and never fails (0x2ffba4). The masks lv1 starts with are
   not determined.
+- `get_spe_interrupt_status(spe_id, class) -> status` (67, 0x2feba4 -> 0x2fe974 -> 0x2fa45c) and
+  `clear_spe_interrupt_status(spe_id, class, status, dsisr)` (66, 0x2fe208 -> 0x2fdfc8 -> 0x2fa2b0): same
+  checks; without a physical SPE the status is 0 and a clear does nothing; otherwise the class's INT_Stat read
+  or cleared through the same table. A clear of class 1 with bit 1 also stores the fourth argument, masked
+  with 0x4e400000, as the MFC DSISR (0x2fa328): it belongs to class 1 faults and stops.
 
 ### The SPE running (SPUThread.cpp, RawSPUThread.cpp)
 
 - The physical SPE `enable_logical_spe` binds is an SPU of the emulator run as a raw SPU: the raw SPU of the
   resource's number (ps2_emu uses 0 to 2), its local store in the emulator's SPU area. The class masks set
   so far go to it (0x2ffba4), and an enabled interrupt that becomes pending raises the class's outlet
-  (`spu_int_ctrl_t::lv1_raise`).
+  (`spu_int_ctrl_t::lv1_raise`). Each class has an interrupt source (vtable 0x362998, made at 0x2fb8d8)
+  that keeps the mask (+112) and listens for the outlet's end of interrupt (0x2ffabc): it raises the outlet
+  again while the class's INT_Stat (priv1 0x140 + class * 8) has a bit of that mask set.
+- SPU_Out_Intr_Mbox (privilege 2, 0x4000) is read when the SPE has written it; the data of an empty read is
+  undefined (CBEA v1.01 15.12) and stops. The mailbox available event a read sets (Me) is not implemented by
+  the emulator's SPU, which stops when an SPE enables it.
 - The window: the local store is memory (a translation of the partition's to it is cached like the memory
   from address 0); the problem state registers (window + 0x40000) are the raw SPU's (`read_reg`,
   `write_reg`), 32 bits wide. ps2_emu's loader (0x1cc00) stops the SPU, sets SPU_LSLR and SPU_Cfg, runs
@@ -423,13 +492,20 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
   recompiler keeps EAH and does not inline MFC commands or the PUTLLC16 pattern, which address memory by
   EAL directly.
 
-## Virtual UART: 164, 165, 166
+## Virtual UART: 164, 165, 166, 202
 
 - `configure_virtual_uart_irq(bitmap)` (0x2f2810): the 32-byte bitmap of interrupting ports has to be in the
   partition's memory (NO_ENTRY), in an ordinary memory region with its 32 bytes inside (TYPE_MISMATCH) and
   within one page (ILLEGAL). The page size of the memory from address 0 is not determined; a bitmap inside
   a 4 KB page is inside a page of any size, and one across a 4 KB boundary stops. A second call is
-  WRONG_STATE (0x2f1474). The outlet is a new object of the partition (0x2f14b0 -> 0x2df6b8).
+  WRONG_STATE (0x2f1474). The outlet is a new object of the partition (0x2f14b0 -> 0x2df6b8). lv1 copies its
+  own bitmap into the partition's and raises the new outlet if a port's bit is set already (0x2f15fc..0x2f1620,
+  0x2f16f4..0x2f1708).
+- `deconfigure_virtual_uart_irq()` (0x2f2f64 -> 0x2f1acc): WRONG_STATE, naming no argument, without an
+  outlet. Otherwise lv1 takes the outlet's listeners off it, takes it out of the partition's table, points
+  its bitmap stores back at its own object (0x2f1c48) and lets the outlet go; its destructor (vtable 0x347f10,
+  0x2e0568 -> 0x2e01fc) disconnects it from its plug and clears the plug's status (0x2c3794). lv1's copy of
+  the bitmap and its count stay. ps2_emu calls it on its way out (0x1e6f4).
 - The ports: lparmgr builds port 2, the system manager's, for the partition with a receive buffer of 0x800
   bytes (PMI 0x10084 from lparmgr 0x8001b1c4, lv1 0x29a238 -> 0x2f2540) and is its peer ("lpar_event").
   After loading any guest the Secure LPAR Loader sets up its dispatcher (0x80000af4 -> 0x80000e34), whose
@@ -440,6 +516,8 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
   receive trigger. When a port's state changes lv1 sets or clears its bit in the partition's bitmap as the
   state meets the mask (port n = bit 63 - n % 64 of doubleword n / 64, lv1 stores the doubleword from its
   own copy), counts the ports set and raises the outlet when the count goes from 0 to 1 (0x2f21f0..0x2f2394).
+  It does so whether the interrupt is configured or not: without it the stores go to lv1's own object and
+  there is no outlet to raise.
 - `read_virtual_uart(port, lpar_addr, bytes)` (0x2f429c): the checks of `write_virtual_uart`; copies what the
   port holds, up to the size asked.
 - `get_virtual_uart_param(port, param)` (0x2f34e0) and `set_virtual_uart_param(port, param, value)`
@@ -516,8 +594,9 @@ than 1 NO_ENTRY, first argument) and device (other than 0 NO_ENTRY, second), the
   connected once (BUSY fourth).
 - `net_control(bus, dev, code, v1, v2, v3)` (0x307d2c -> 0x244a84): codes 1 to 11. Code 1 is the MAC
   address, RPCS3's (`np_handler::get_ether_addr`). Code 2 is the port status (bit 0 link, bit 1 full duplex,
-  bits 4 to 6 the speed); the model's cable is RPCS3's network setting, and only "disconnected" is followed
-  (see "Approximations"). Code 4 is a traffic class's VLAN id (table in the code). Its DMA region uses the
+  bits 4 to 6 the speed); the model's cable is RPCS3's network setting, and only "disconnected" is followed:
+  each PHY class lv1 can pick by the chip's id (0x3ac450: 0x35d3d0, 0x35d240, 0x35d310) starts with link,
+  duplex and speed 0 and only a link coming up changes them, so the answer is success with no bit set. Code 4 is a traffic class's VLAN id (table in the code). Its DMA region uses the
   south bridge's I/O space as the USB controllers' do (type 2, 0xc0000000 for ps2_emu's first).
 
 ## Storage devices (bus 4): 170, 174, 197
@@ -557,7 +636,11 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   and a size has to be partition memory to the end of its region (an I/O address of the device's DMA regions
   is taken as such, not followed). The ATAPI device (0x272be4) takes commands 1, 2, 0x10, 0x11, 0x13, 0x14,
   0x19 to 0x1c, 0x21, 0x24, 0x26, 0x27, 0x29, 0x30 (ILLEGAL otherwise), checks lv1's access list for storage
-  commands (0x31d34c) and queues the command for a timer (16 entries at +0x1880).
+  commands (0x31d34c) and puts the command in its queue (16 entries of 88 bytes at +0x1880). When the entry
+  +0x1e08 names is free and the drive is ready, it starts the command on the drive at once (0x272d20..0x272e78)
+  and the call returns with the command running; the drive's interrupt ends it. Otherwise the command waits in
+  the queue for a timer (0x272eac..0x272f7c), which is not followed: the model stops when a command is sent
+  while another runs.
 - The access list is the `SCE_CELLOS_SS_INIT_LV1_ACL` entry of default.spp: 32-byte entries {LAID, LAID mask,
   key (command << 32 | ATAPI operation code, 0 = every command), permissions}; its storage table allows every
   command to the LAIDs 0x101..., 0x102... (the PS2 partition's) and 0x104..., and single commands to
@@ -565,7 +648,13 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
 - Command 1 sends a packet: Linux's `lv1_atapi_cmnd_block` (packet, length 12, blocks, block size, protocol
   0/1/2/3, direction). The BD drive model (`lv1_bdvd.cpp`) answers from the MMC command set; the status is 0
   or CHECK CONDITION with the sense key, ASC and ASCQ in its low 24 bits (Linux `decode_lv1_status`).
-  Implemented: MODE SENSE(10) and MODE SELECT(10) of page 0x1a (Power Condition).
+  Implemented: MODE SENSE(10) and MODE SELECT(10) of page 0x1a (Power Condition). Command 0x10 (0x272740,
+  a data buffer of 8 bytes or more, no command block) has lv1 clear 8 bytes and run READ CAPACITY (packet
+  0x25, 0x2624bc -> 0x268718) into them on the drive.
+- `storage_get_async_status(dev) -> tag, status` (0x3093ac -> 0x251e9c -> device method +280, 0x255df8, common
+  to the disk, the BD drive and the flash): the device checks, then the partition's lowest-numbered done request
+  of the 16 (+0xaa8, 48 bytes each), freed; without one a device event left for the partition as an opener
+  (+0xa28/+0xa68, returned with tag -1), which the model's devices never post; then NO_ENTRY.
 - `storage_check_async_status(dev, tag) -> status` (0x30926c -> 0x255ad8): the same device checks, a tag above
   15 ILLEGAL; a request of the partition that is done gives its status and frees the tag, anything else is
   NO_ENTRY. ps2_emu's CDVD calls it from its interrupt handler (0x222cc) and waits for bit 0x4000 of its event
@@ -573,27 +662,37 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
 - The disc: `/dev_ps2disc/` of vfs.yml names the root of a host optical drive (`D:/`) or a folder of a disc's
   files (see "Proof of concept", "Storage").
 
-### The disk (`lv1_disk.cpp`)
+### The disk (`lv1_disk.cpp`, `lv1_ufs2.cpp`)
 
-The disk (storage device 3, type 0) is a file of the host, "Disk Image" of the PS2 Emulator settings: the
-sectors of the disk in order, as lv1 delivers them to a partition. On the console the sectors are enciphered on
-the medium with keys of the console and lv1 deciphers them on the way; the image holds them deciphered and the
-cipher is not modelled. Nothing in the image is interpreted but the region table.
+The disk (storage device 3, type 0) holds what a console's holds where lv1 and ps2_emu look: a region table at
+sector 0 and, in region 1, the GameOS's UFS2 file system, which is the emulator's `/dev_hdd0`. The volume is
+made from that directory when the disk is probed: its metadata is built and kept in memory, its files' data is
+read from and written to the host files, so what ps2_emu saves is what the XMB sees. Where inodes and blocks lie
+is the volume's own placement, as on a console it is the GameOS's. A write that would change the file system's
+structure (metadata, free blocks, a file's size) is not implemented and stops. On the console the sectors are
+enciphered on the medium with keys of the console and lv1 deciphers them on the way; the model's are plain, as
+lv1 hands them to a partition.
 
 - **Regions.** When it probes the disk lv1 makes region 0, the whole device, with one access entry
   {0x1070000001000001, rights 3} (0x25aed0), then reads 4096 bytes at sector 0 (0x25b858): 64-bit big-endian
   words, +0x10 the magic 0x0face0ff, +0x18 0xdeadface, +0x20 a version (above 2 for this kind of table), +0x28
   a word that has to be 1 or 2 (otherwise no entry is taken; lv1 keeps the word with the device), and from
   +0x30 eight entries of 0x90 bytes: start sector, size in sectors (0: no region), eight access entries of LAID
-  and rights. The layout is that of `struct disklabel` of the Linux PS3 patches. Without an image the model's
-  disk has no table.
+  and rights. The layout is that of `struct disklabel` of the Linux PS3 patches. The model's table has one
+  entry, region 1, with the GameOS's LAID (0x1070000002000001) and rights 3.
 - **Region ids.** A request names a region by its position among the visible ones, in that order: those
   whose first access entry has rights -1 or bit 3 clear (0x25b14c). Flag bit 0, and bit 1 of a write, count
   all regions instead.
 - **`storage_read`** (245, 0x2514c8 -> 0x254fb8): the access check, the region (NO_ENTRY), the bounds
   (ILLEGAL), then flags against 0xfffffffe00ffffd9 (ILLEGAL). **`storage_write`** (246, 0x2517b4 ->
   0x254cb4): the access check, flags against 0xfffffff800ffffc1 (ILLEGAL), the region, the bounds. The
-  device's sector is the region's start plus the request's.
+  device's sector is the region's start plus the request's. Then the common request method (+0x140, 0x2572a0)
+  takes a tag (0x25397c) and hands the request to the device class (+0x178): the disk's ATA device (0x26e7b0,
+  queue at +0x1860, head +0x1de8) and the flash (0x28010c, queue at +0x1970, head +0x1ef8, started by 0x27b62c)
+  start it at once when the head's entry is free (and the disk is ready), the call returning with the transfer
+  running; the device's interrupt ends it. Otherwise it waits in the queue (the disk for a timer, 0x26ea14; the
+  flash until the running request ends), which is not followed: the model stops when a request is sent to a
+  device while one runs.
 - **Access check** (0x25b5ac, for requests with flag bits 0 and 1 clear when the device has the check on):
   the region's access list is searched for the partition's LAID (0x25d59c) and its rights are tested against
   the flags with bit 0 (read) or bit 1 (write) set; no entry is DENIED_BY_POLICY, except that region 1 of the
@@ -601,8 +700,9 @@ cipher is not modelled. Nothing in the image is interpreted but the region table
   partition's (0x25b6f8..0x25b794).
 - **ps2_emu** (0x42588..0x43e88) reads and writes region 1 with flags 0, 32 sectors a read, and runs its own
   UFS2 code on it: the superblock at sector 0x80, then the root directory; the memory card images are the
-  files of `/savedata/vmc` (0x43dc8). Opening a disk without a table is DENIED_BY_POLICY and ps2_emu goes on
-  without memory cards.
+  files of `/savedata/vmc` (0x43dc8), and its boot parameters `/tmp/game/ps2bootparam.dat` (0x20368), which the
+  XMB's `game_ext_plugin` writes before it starts the PS2 mode. Opening a disk without a table is
+  DENIED_BY_POLICY.
 
 ## Memory: 0
 
@@ -622,8 +722,27 @@ The command executor (0x80007bb4) asks the command's class for the packet size (
 when it differs), whether it is allowed (+0x28, status 0xc), then runs it (+0x10): code 0 answers at once,
 code 1 queues the command (0x80007b04) and the answer comes when the AV manager runs it again internally
 (its r7 = 0) after the System Controller (`/dev/sc0`) answers. A version other than 0x205 is status 3; an
-unknown cid is dropped. `scratchpad/avcmd.py` resolves a cid's class. Modelled: 0x01000001 and 0x02000001
-(status 0, they notify lparmgr objects), 0x02000003 (audio outputs, status 0).
+unknown cid is dropped. Followed, with the class's size and permission (0x8000ce74 and 0x8000ce80 allow when
+the byte at 0xc000cecc is set, which 0x800073b8 does for PS3_LPAR and the PS2 partitions); each answers status
+0xd when its answer buffer has 11 bytes or less left, which the model's never has:
+
+- 0x00000001 (0x80014030): keeps the version and ORs the word at +8 into 0xc000d050; status 0. With bit 31 of
+  that word set it adds 4 bytes from 0x8001e9d0, not followed (stops).
+- 0x01000001 and 0x02000001 (0x8000b508, 0x8000bce4): notify lparmgr objects; status 0.
+- 0x01000004 (0x8000cc70): status 14 when the AV manager's format checks fail (0x80025b38, 0x800260ec, both
+  through 0x800258c0 and 0x800259cc), else 0. For a partition whose type byte (+584 of the AV manager, 2 for
+  PS2_LPAR, 0x800073b8) is not 0 they come down to: the head (word at +8) at most 1, the word at +12 at most
+  16, the halfword at +18 at most 1, and the head's mode (+208) 0, which it is from 0x8002634c until command
+  0x01000006 sets it (0x8002622c, not sent by ps2_emu).
+- 0x01000009 and 0x0100000a (0x8000bbcc, 0x8000bc58): status 0 whatever the AV manager's call returns.
+- 0x02000002 (0x8000c988 -> 0x80004b60): status 17 for an output (byte 8) other than 0, 1, 0x10, 0x20, 0x21 or
+  a sampling frequency index (word at +20) outside 2..7, else 0 (0x80004918 sets the audio block).
+- 0x02000003 (0x8000c8d0 -> 0x80004f60), 0x02000004 (0x8000c818 -> 0x800056e0), 0x02000005 (0x8000c760 ->
+  0x800059f0), 0x02000007 (0x8000c5f0 -> 0x80004ea8): set the audio outputs or the audio block and always
+  succeed; status 0.
+
+What these commands write to the audio block and the display registers is not modelled (see "Proof of
+concept", "RSX registers, audio and video").
 
 The AV settings depend on state lparmgr keeps from the system's boot and the partitions it ran before
 (the mute state object 0x800067c4, the AV version byte +0x210 from System Controller command 0x30 that sets
@@ -660,20 +779,30 @@ and descriptors (the Linux PS3 glue):
   shadow registers but the execution state, and class 1 interrupts (MFC translation faults).
 - **The devices on the USB ports**: the card reader, the internal hub and what is plugged in. The Bluetooth
   module and one pad are proofs of concept.
-- **The Gigabit Ethernet device's traffic**: descriptors, DMA and interrupts, and a link up.
+- **The Gigabit Ethernet device's traffic**: descriptors, DMA and interrupts, a link up, and the calls 185..190, 195
+  and 196, which ps2_emu does not make with the link down.
 - **The storage commands** other than the ones listed under "Storage commands", and the contents of the
   flash's other regions (see "Proof of concept", "Storage").
 - **The disk** (see "The disk"): region tables of the other kinds (magic 0xdeadbeef or 0xc01dbeef, versions up
   to 2), lv1's second read when sector 0 has no table, whether the disk's access check is on (the byte the
   device is made with, 0x287f90), `sys.ac.misc` and the capability `ios.ata.region0.access`. A request the
   region's access list refuses stops, because the answer depends on them.
-- **lparmgr's AV settings manager** (vUART port 0): three commands are followed; the others are answered as
-  done (see "Proof of concept").
+- **lparmgr's AV settings manager** (vUART port 0): the commands that wait for the AV hardware's answer
+  (0x4, 0x10002, 0x20002, 0x20003, 0x4000001 among those ps2_emu sends) are answered as done (see "Proof of
+  concept").
 - The EHCI and OHCI interrupts, the virtual UART and the SPE outlets are re-armed on end of interrupt
   (listeners, 0x2dfd88); other I/O interrupt outlets stop there.
 - The rest of the system manager services, and writes to port 10.
 - `read_htab_entries` with the largest indices, for which lv1's bound check wraps and it reads past its
   table: it stops.
+- `put_iopte` with ioid 0 the partition does not hold, which depends on `sys.pci.share` (see "I/O address
+  spaces").
+- **The calls that give resources back** but 117, 119 and 202: `destruct_logical_spe` (54, through a method of
+  the logical SPE's class, 0x2fd878 -> 0x2fb018), `close_device` (171), `unmap_device_mmio_region` (173),
+  `free_device_dma_region` (175), `unmap_device_dma_region` (177), `gpu_close` (211), `gpu_device_unmap`
+  (213), `gpu_memory_free` (216) and `gpu_context_free` (218). ps2_emu makes them only while it takes itself
+  down (0x3f38, 0x20c54..0x20c80), after asking the system manager to shut the partition down, which ends the
+  model's emulation first.
 
 ## Approximations
 
@@ -703,10 +832,11 @@ on a CECHA01 replaces any of them.
   window is 0x60000000 with 1 MB for any BAR up to 1 MB; ps2_emu maps the first memory window it finds
   and uses 4 KB of it (0x1d4ec..0x1d528).
 
-- **System manager service 11's A, B and C are sent as 0**. A and B are lparmgr bytes at
-  0xc000d35d/e and C the system controller's wake source (0xc000d2d8); ps2_emu reads only byte 15 of the
-  answer (0x1f770..0x1f7b0), so they cannot change the boot.
-
+- **System manager service 11's C is sent as 0**: the system controller's wake source (0xc000d2d8), a value
+  of the hardware. A and B are determined: lparmgr stores them only through 0x800206dc, they start at 0, and a
+  boot into the PS2 partition (kind 2, 0x8001e2c0) sets them to 0 (0x80018f8c, 0x80018fc4 -> 0x800188d4) and
+  boots by a path that leaves them (0x8001903c). ps2_emu reads only byte 15 of the answer (0x1f770..0x1f7b0),
+  so C cannot change the boot.
 - **The Sony registers of the USB OHCI window** (0x800 to 0xfff): the model keeps what was written.
   ps2_emu's reset handshake at 0xff0 (bits 16 and 17 to read back set) and its writes to 0x804 and 0x80c
   are all it does with them.
@@ -715,15 +845,11 @@ on a CECHA01 replaces any of them.
   HCSPARAMS but N_PORTS (no port power control, one companion owning both ports), HCCPARAMS (0: 32-bit,
   1024-entry frame list, no park). The port counts (2) are derived from ps2_emu's driver.
 
-- **Gigabit Ethernet port status with the link down** (`net_control` code 2): what the PHY's
-  speed method answers with no link has not been followed; the call succeeds with no bit set. ps2_emu only
-  tests bit 0, and a failure takes it down the same path (0x26e98..0x26eb4). RPCS3 with its network
-  enabled (a link up) stops.
-- **An SPE outlet asks again while an enabled interrupt of its class is pending** (INT_Stat & INT_Mask) at
-  its end of interrupt; lv1's path from the SPE interrupt to the outlet has not been followed.
 - **ps2_emu's word store to the first half of SPU_Cfg is ignored** (0x3f400). The register is
-  64 bits wide, the modes are bits 62:63 and the first half is reserved; the handbook does not define an
-  access of another size. The value (3) is the one the loader already stored as a doubleword (0x1cc54).
+  64 bits wide, the modes are bits 62:63 and the first half is reserved (CBEA v1.01 16.4), and a privilege
+  register whose high word is reserved does not allow a write of the high word (Cell BE Registers v1.5, 1.2,
+  Table 1-2), so what the SPE does with one is not defined; the model treats it as a write to reserved bits,
+  which has no effect (1.3). The value (3) is the one the loader already stored as a doubleword (0x1cc54).
 
 - **The model's storage devices**: the CECHA01 has NAND flash, so no vflash (the loader
   parameter `sys.flash.ext` that makes one, 0x252870, is the NOR models'; psdevwiki: the vflash is on the
@@ -732,17 +858,17 @@ on a CECHA01 replaces any of them.
   holds 0xff, flash, BD and disk with ids 0 to 3. ps2_emu finds them by type; the ids only come back in
   hypercalls.
 
-- **Storage commands complete when they are sent**: lv1 queues a command and a timer runs it on
-  the device; the model runs it within `storage_send_device_command` and the request is done when the call
-  returns (the event port is raised then). ps2_emu sends with EE off and stores the tag before enabling it
-  (0x221c4..0x22254), so its interrupt handler still sees the tag.
 - **The BD drive's Power Condition page starts with no timer**: the drive firmware's values have
   not been determined; ps2_emu only keeps them and then selects both timers off.
 - **`ss.param.product.mode` is 0xff**: the console's EEPROM flag, "not in product mode" on a retail
   console as the public 3.41 dump shows; ps2_emu only compares it with 0xff (a failed read counts the same).
-- **`allocate_memory` succeeds**: the physical memory lv1 has left and any limit for the partition
-  have not been followed; in the PS2 mode the GameOS partition does not exist. ps2_emu's memory card cache (17
-  MB) is the first such allocation.
+- **`allocate_memory` succeeds**: lv1 has no limit per partition there (0x2dee58 checks only the arguments).
+  With the partition's byte at +152 clear it takes the pages one by one from the memory pool of the
+  partition's node (0x2df204: 0x2cdc6c on +80, then 0x2cd870), a buddy allocator (0x2c14bc -> 0x2beaf4) that
+  tries to reclaim pages once before it fails (0x2bf24c, 0x2c1378); whether the pool has the pages left
+  depends on everything lv1, its processes and the partition took since the boot, which is not followed. In
+  the PS2 mode the GameOS partition does not exist; ps2_emu's memory card cache (17 MB) is the first such
+  allocation.
 
 ### Defaults the model starts from
 
@@ -769,30 +895,16 @@ none of them should be read as a description of the console.
   LPAR Loader's dispatcher; served on the console by lv1 process 4, 0x8001e724 -> 0x80020638, which authenticates
   the disc with the drive). Answered with return value 0 and no output: the console's security
   components are outside what this model covers. ps2_emu ignores the result at both call sites (0x24b78, 0x25438).
-- **AV settings** (vUART port 0): every command but the three followed is answered with status 0.
-- **Resource release calls** (54, 106, 117, 119, 171, 173, 175, 177, 202, 211, 213, 216, 218): success, nothing
-  is released.
-- **Gigabit Ethernet** calls 185..190, 195, 196: success (the model's cable is unplugged); `net_control` code 7
-  (wireless coexistence, 0x244be4): BUSY, as with the wireless module not running.
-- **`lv1_get/clear_spe_interrupt_status`** (67, 66): the raw SPU's INT_Stat; lv1's handlers were not followed.
-- **`lv1_put_iopte`** (15): the entry is only recorded, for the audio block's DMA.
-- **`lv1_storage_get_async_status`** (249): a finished request or NO_ENTRY; the handler was not followed.
-- **`lv1_gpu_context_iomap/iounmap`** (221, 222), **`context_attribute`** (225), **`gpu_attribute`** (228) and the
-  memory behind `gpu_memory_allocate` / `gpu_context_allocate`: served by the emulator's `sys_rsx` syscalls
-  (`lv1_gpu.cpp`), on the premise that lv2's syscalls wrap the same hypervisor calls. The addresses the guest
-  gets still come from lv1's allocator as described under "RSX".
+- **AV settings** (vUART port 0): the commands that hand a request to the AV hardware and answer from its
+  reply (0x4 through 0x800163d0, 0x10002 through 0x800171c8, 0x20003 through 0x8001352c, and 0x20002 and
+  0x4000001) are answered with status 0 and no data; 0x4's answer would carry the monitor's information.
+- **Gigabit Ethernet** `net_control` code 7 (wireless coexistence, 0x244be4): BUSY, as with the wireless module
+  not running.
 
 ### Interrupts
 
-- **`raise_storage_port`**: ps2_emu never enables the plug of its storage port (0x225a0, after the one
-  `set_interrupt_mask` of boot at 0x3d50), so it only sees a finished request at the next interrupt of the
-  thread. When a storage request finishes the model also raises an enabled event receive port of the same
-  thread. It was added when the model had no USB device to interrupt regularly; it has not been re-tested
-  without it since the Bluetooth module was added.
-- **Storage requests finish when they are sent** (already listed above), now also for the flash and the disk.
 - A stop request to an SPE waits (at most 20 ms) until the emulator's SPU thread has been seen executing: on the
   console the SPE has run thousands of instructions by then, and ps2_emu's loader relies on it (0x1cc74).
-- Reading an empty SPU_Out_Intr_Mbox (privilege 2, 0x4000) returns what it last held.
 
 ### Storage
 
@@ -805,7 +917,7 @@ none of them should be read as a description of the console.
   profile is reported as Sony's 0xff61/0xff60 when the disc's SYSTEM.CNF names BOOT2; a folder is served as a
   synthetic ISO 9660 volume whose file placement is the model's (`lv1_iso9660.cpp`). The drive's raw read 0xD1
   (2064-byte DVD data frames, ps2_emu 0x22b78) is put together from READ(10): ID 0x20 and the sector number plus
-  0x30000, the IED, CPR_MAI and EDC left 0. Storage command 0x10 (0x272740) is taken as READ CAPACITY.
+  0x30000, the IED, CPR_MAI and EDC left 0.
 
 ### USB devices (`lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`)
 
@@ -831,19 +943,39 @@ ps2_emu's IOP.
 ### RSX registers, audio and video (`lv1.cpp`)
 
 - The registers reached through `lv1_gpu_device_map` are plain storage, except the status bits below.
-- **Audio block**: see `lv1_audio_out`. The sample layout (8 channels, blocks of 64 frames, 16-bit big-endian,
-  48 kHz) and the silent buffer at I/O 0x20004200 were read from what ps2_emu's SPU2 program sends; a request's
-  KICK bit is kept for the time its samples take; the program is paced with signal notification 2 = 0x101 while
-  the host's queue is below 2048 frames (who signals on the console is unknown); the status bits of 0x86104,
-  0x87300 and 0x87500 follow the enable bits.
-- **Video input**: see `lv1_video_in_frame` and `rsx_register_load`. Status registers are constants of an NTSC
-  interlaced signal with the line counter on the host's clock; each picture of the core becomes one 2880x240
-  field; the second capture buffer's address is read from ps2_emu's own memory (0x72b3ac, 4.93 only) and fields
-  are written by parity, which leaves one field on screen.
-- **RSX methods** (`rsx_methods.cpp/.h`): the methods of subchannel 2 (0x4000..0x5fff), which the libgcm linked
-  into ps2_emu initialises, are accepted and do nothing; a semaphore context DMA handle of 0 is taken as the
-  default semaphore objects. What object ps2_emu has on subchannel 2 was not determined, and it may be what
-  moves captured fields between the two buffers.
+- **Audio block**: see `lv1_audio_out`. Its registers are Linux's snd_ps3 ones (`sound/ppc/snd_ps3_reg.h`)
+  from RSX register 0x80100: DMA channels 0..9 at 0x210 + 0x20 * n (KICK, SOURCE, DEST, DMASIZE), the
+  serial outputs' control at 0x6004 and the S/PDIF outputs' at 0x7200 and 0x7400. ps2_emu's requests all have
+  EVENT ALWAYS (others stop), DEST target 1 (the FIFO) and a SOURCE target 3 that Linux does not name, read as
+  an I/O address (an inference). What is still the model's: the sample layout (8 channels, blocks of 64 frames,
+  16-bit big-endian, 48 kHz) and the silent buffer at I/O 0x20004200, read from what the SPU2 program sends;
+  only serial output 0 is played, an S/PDIF request is over at once; a request's KICK bit is kept for the time
+  its samples take; an output runs (ASORUN, SPORUN) as soon as it is enabled; the program is paced with signal
+  notification 2 = 0x101 while the host's queue is below 2048 frames.
+  How the console signals it, as far as followed: no PPE store reaches that register. ps2_emu maps the page of
+  the SPU2 SPE's problem state that holds signal notification 2 (+0x1c000) at I/O address 0x30000000
+  (`put_iopte`, ps2_emu.elf 0x4088c..0x408c0; SPU_Cfg has both signals in OR mode). It then programs an RSX
+  unit at 0x8a000 (a window of its own in `gpu_device_map`; lv1 only clears 0x8a000..0x8a050 at reset,
+  0x21ac68): entries at 0x8a200 + 0x10 * i of {0x3000000d (that I/O address and flags), a value, 0x100a0},
+  entries 5 to 11 with the values 0x1, 0x10, 0x100, 0x1000, 0x10000, 0x100000, 0x1000000, and a table of
+  bytes at 0x8a030.. (0x80 | entry) that routes sources 4..7 to entry 7, 8..11 to 10, 16 to 5, 20 to 6, 25,
+  26 and 27 to 11, 9 and 8. The SPU2 program's handler takes 0x100 as a buffer freed and 0x1 as "send one",
+  0x10 as "send two". **Not determined**: which hardware event each source is. Sources 4..7 match the four
+  DMA channels (0..3) that carry the sound and 8..11 the four S/PDIF ones (4..7), an inference from the
+  counts. `gpu_attribute(0x100, n, v)` stores v to RSX register 0x88280 + 4 * n for n in the mask 0xc00001c1
+  (lv1 0x2108a8 -> 0x2191dc); ps2_emu's 0x302f00a (n = 7) and 0x303f00a (n = 8) have no public meaning.
+- **Video input**: see `lv1_video_in_frame` and `rsx_register_load`. The signal is an NTSC interlaced one on the
+  host's clock: the line and the field parity in 0x200294, and a field captured from the GS's last picture in
+  the middle of each field. ps2_emu points the capture at one of two destinations by the parity it reads (bit 31
+  of 0x200294, 0x7886c; 0x78c3c, 0x7890c); the model writes into the destination ps2_emu stored last the lines of
+  the parity it had read then, which keeps the weave right when ps2_emu, slower here than on the console, leaves
+  a field out. How the block itself times fields has not been determined.
+- **RSX semaphores** (`rsx_methods.h`): the libgcm linked into ps2_emu binds both semaphore context DMAs
+  (methods 0x60 and 0x1a4) to handle 0, which in lv1's driver is the context's NV1_NULL object (class 0x30,
+  0x214088); its semaphore objects are 0x66606660 and 0x66616661 (0x2145a0..0x2145d8). What the RSX does with
+  semaphore methods through a null context DMA has no public description; handle 0 is taken as the default
+  semaphore objects. Subchannel 2, which ps2_emu binds to that same handle 0, is followed: NV1_NULL does nothing
+  (envytools, PGRAPH overview), so its methods do nothing; another object bound there stops.
 
 ### The emulator's side (not console behaviour)
 

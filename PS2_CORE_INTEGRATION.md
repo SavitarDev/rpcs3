@@ -154,16 +154,45 @@ What goes wrong first, and where to look:
 
 On the console the EE runs at its own clock and ps2_emu's IOP runs natively on the PPE, fast. Here the IOP is
 PPE code that RPCS3 interprets (or compiles, for its inner loop), with every hardware access a message to an
-SPU thread: it is far slower relative to the EE than on the console, and the ratio is not controlled.
+SPU thread, and the core's EE runs on a host thread of its own. What the reference core does about it, and
+what a core of yours has to do too:
 
-- A game that polls an IOP RPC server in a tight loop from the EE can starve the IOP's lower-priority threads
-  for good. The reference core therefore waits 500 microseconds of host time between the IOP starting a SIF0
-  transfer and the IOP being told of the next SIF1 transfer. That is a workaround, not hardware behaviour.
-- Two intermittent failures are open and may be of this kind: a boot that stops after the PS2 logo (the EE or
-  the BIOS waiting for an IOP answer that does not come) and an EE jump to a bad address a few seconds after
-  reset. Neither has been traced.
-- The right fix is a common clock: advance the EE and ps2_emu's IOP against each other. The interface has
-  `ps2_chip_run(cycles)` for a host that would drive the EE that way; nothing calls it.
+- **Register accesses in order.** The bridge calls `ps2_chip_iop_register_written` and `..._read` from
+  RPCS3's threads. The reference core carries every access out in the order it was made: a read waits until
+  the writes made before it have been applied, as a register of the hardware would show them. Answering reads
+  at once while writes still waited in a queue made ps2_emu handle one end of a SIF0 transfer twice now and
+  then and restart the channel from a stale TADR; the EE then received packets of zeroes and jumped to a bad
+  address. The accesses are carried out on the EE thread, or, while the EE thread waits for the host's clock
+  (between two of its event tests, the core's state not in use), at once on the thread that makes them; the
+  EE thread goes on once they are done. Waking the EE thread for each access and waiting to be woken in turn
+  cost a read about 40 microseconds; carried out at once it costs about 2.
+- **The EE at the console's clock.** The EE thread compares its cycles (294.912 MHz) with the host's clock at
+  every event test and waits while it is ahead by more than 250 microseconds; an access from the IOP side ends
+  the wait at once. An EE that ran a frame's cycles in a burst and slept until the vertical blank would see
+  every answer of the IOP a frame late, and a game that talks to the IOP thousands of times while it loads
+  would barely move.
+- **No work on the EE thread that the console does elsewhere.** Whatever the EE thread spends outside the EE
+  (drawing, handing a picture over) is time in which it answers no register access. The reference core keeps
+  PCSX2's rasterizer threads, and RPCS3 converts the pictures for the RSX's video input on its own thread.
+- **PCSX2's event scheduling.** With no IOP event pending, `iopEventTest` has to schedule the next look at the
+  IOP a short way ahead (PCSX2's `iopWaitCycles`, 384 IOP cycles): the EE's event test converts the distance
+  to EE cycles in an `int`, and a far one overflows there into an event test every 48 EE cycles.
+- **A pause between the IOP's reply and the EE's next command (proof of concept).** Here the IOP side needs
+  about 1 ms of host time for one SIF exchange, measured with Persona 3 FES: some 200 microseconds before
+  ps2_emu's IOP takes the interrupt of the command (an External interrupt waits until the compiled IOP core
+  returns to the interpreter, see `lv1.md`), then some 25 register accesses, each a message to the "sif" SPU
+  program and back. The EE, at the console's clock, sends its next command about 120 microseconds after the
+  reply. Persona 3 FES asks sdrdrv (RPC 0x90f0) again as soon as it answers, some 850 times a second, which
+  keeps the IOP's higher-priority RPC server thread busy for good: the lower-priority threads the game waits
+  for (libsd's tick, ADX streaming) never run, and the game never turns its display on (both read circuits of
+  the PCRTC stay off; the screen stays on the last picture of the PS2 logo while the sound goes on). The
+  reference core therefore holds back the IOP's interrupt for the end of a SIF1 transfer until 500
+  microseconds after the IOP started its last SIF0 one; the EE goes on meanwhile. (An earlier version stopped
+  the EE thread for the gap instead, which held the game at 45 frames a second where it runs at 60.) On the console, where the game runs, the IOP has to be idle again before the next
+  command comes, so it answers faster than here; how fast has not been measured there. Taking the pause out
+  needs the IOP side's exchange to get that fast here.
+- How close the two clocks come to the console's has not been measured. The interface has
+  `ps2_chip_run(cycles)` for a host that would drive the EE by cycles instead; nothing calls it.
 
 ## Video
 

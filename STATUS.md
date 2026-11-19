@@ -58,11 +58,12 @@ The addresses cited are those of the 4.93 images. No other firmware version is h
 
 ### The disk
 
-ps2_emu keeps its memory cards as files on the PS3's disk (`/savedata/vmc/*.VM2` of the first region's UFS2
-file system) and reads and writes the disk itself, sector by sector. "Disk Image" under "PS2 Emulator" in
-`config.yml` names a host file with the disk's sectors as lv1 hands them to a partition (deciphered): the
-region table at sector 0, then the regions. The model reads the region table the way lv1 does and passes the
-sectors through; it does not make the image. Without one ps2_emu runs with no memory cards.
+ps2_emu keeps its memory cards as files on the PS3's disk (`/savedata/vmc/*.VM2` of the GameOS's UFS2 file
+system, region 1) and reads and writes the disk itself, sector by sector. The model's region 1 is the
+emulator's `/dev_hdd0`, so the cards are the `.VM2` files the XMB manages, and a save is in the file at once.
+The card a game uses is chosen by the XMB on the console (`/tmp/game/ps2bootparam.dat`, written when it starts
+the PS2 mode); booted directly, ps2_emu has no boot parameters and the card is assigned in its own menu at
+every boot.
 
 Log channels: `lv1` (the hypervisor calls), `ps2_emu` (the guest's own printf), `ps2_bridge`, `ps2_chip` (the
 core's messages), `lv1_usb`, `lv1_ds3`, `lv1_bt`, `lv1_bdvd`, `lv1_iso9660`, `lv1_flash` and `lv1_disk`. Most of what the
@@ -77,19 +78,22 @@ Tested with a PCSX2-based core (kept outside this repository) and one game, Pers
 - Video through ps2_emu's own RSX pipeline, audio through RPCS3's audio backend, a DualShock 3 through RPCS3's
   pad handlers, the disc from a host drive or from a folder.
 - ps2_emu's own notices (its fonts come from `dev_flash`).
+- Memory cards (see "The disk"): ps2_emu lists the XMB's cards, the card is assigned to a slot, the game saves
+  to it and loads the save back, and the XMB shows the saves.
+- Full speed in the scenes measured (the dormitory, menus, the opening): the EE at 59.94 vertical blanks a
+  second and the game at its 30 frames a second, with the sound continuous.
 
 Nothing else has been tested.
 
 ## What does not
 
-- **Memory cards in a game.** The disk is modelled (see "The disk") and ps2_emu mounts the file system of a
-  test image, but choosing a card in ps2_emu's menu and saving have not been tested yet.
-- **Video quality.** One field of the interlaced signal is shown, its lines doubled, so half of the vertical
-  resolution. Movies show bands of the previous frame at scene changes. Only NTSC interlaced is followed.
-- **The settings the XMB passes.** Booted directly there is no inter-lpar parameter, so ps2_emu uses its
-  defaults (the enter button is circle, the language its default).
-- **Intermittent failures**, not traced: a boot that stays on a black screen after the PS2 logo, and an EE
-  jump to an invalid address a few seconds after it starts. Restarting gets past both.
+- **Video.** Only NTSC interlaced is followed; the block's own timing of fields is not modelled (see
+  "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
+  at the "NEVER" title); whether that is the movie's own effect or the model's has not been determined.
+- **The settings the XMB passes.** Booted directly there is no inter-lpar parameter (the first 0x4f0 bytes of
+  the XMB's `ps2bootparam.dat`), so ps2_emu uses its defaults: the enter button is circle, the language is its
+  default, the memory cards are not assigned, and the PS2's clock reads zero, which saves record as
+  31/12/2069.
 - Rumble and the pad's LEDs, the network, PAL, PlayStation 1 discs (`ps1_emu`), the other PS2 emulators of
   later models (`ps2_gxemu`, `ps2_netemu`), and anything but Windows for the host drive and for loading the
   core.
@@ -99,20 +103,31 @@ Nothing else has been tested.
 The guest's PPE code runs on the PPU interpreter, one instruction at a time, with its address translation
 cached per thread. ps2_emu's IOP core, by far the hottest part, can be compiled with LLVM as an "island" the
 interpreter enters (the "IOP Core" setting, `ppu_compile_supervisor_island`). Its range is recognised by an
-instruction of the 4.93 image. Full-screen movies ran a few percent slow on the one machine it was measured
-on.
+instruction of the 4.93 image.
+
+The EE+GS core runs on a thread of its own and is held to the console's clock (see "Timing" in
+`PS2_CORE_INTEGRATION.md`); the RSX's video input converts and stores each picture of the GS on a thread of its
+own too, so that the EE does not wait for it. In the scenes measured the EE's thread is idle about three
+quarters of the time.
 
 ## Open problems
 
 The complete lists are at the end of `lv1.md`. The ones that matter most for going on:
 
-1. **A way to make disk images.** The model takes an image of the disk and nothing in the emulator creates
-   one or puts files in it.
-2. **The RSX's video input.** How fields get from the capture to the buffer ps2_emu samples, and what tells
-   ps2_emu a field's parity and timing. The second capture buffer's address is currently read from ps2_emu's
-   own memory.
-3. **A common clock** for the EE core and ps2_emu's IOP ("Timing" in `PS2_CORE_INTEGRATION.md`).
-4. **The two intermittent failures** above.
+1. **Starting the PS2 mode from the XMB.** The XMB's `game_ext_plugin` writes the boot parameters (the cards
+   chosen for the game among them) and asks the system to boot the PS2 partition; neither the XMB seeing a PS2
+   disc nor that boot is implemented, so ps2_emu is booted directly and forgets the cards.
+2. **The RSX's video input.** ps2_emu points the capture at a destination per field parity, which the model
+   follows; the block's own timing (when a field is captured against the line counter ps2_emu reads) is not
+   modelled, and PAL and progressive signals are not followed.
+3. **The IOP side's speed.** One SIF exchange takes ps2_emu's IOP about 1 ms of host time here. A game that
+   asks an IOP RPC server again as soon as it answers then starves the IOP's other threads and never turns its
+   display on (on the console, where it runs, the IOP has to answer faster); the reference core holds the EE's
+   next command back with a pause (a proof of concept, "Timing" in `PS2_CORE_INTEGRATION.md`). What the time goes into: the External
+   interrupt waiting for the compiled IOP core to return to the interpreter, and each register access being a
+   round trip to an SPU program through RPCS3's threads.
+4. **The clock.** The EE is held to the host's clock and ps2_emu's IOP runs as fast as RPCS3 runs it; how close
+   that comes to the console's timing between the two has not been measured.
 5. **lparmgr's services**, which are answered by hand. Running lv1's own lparmgr image would replace them.
 6. **Re-verification.** The followed part was written against lv1 4.93 over several months and has not been
    re-checked address by address since the code was reorganised.
