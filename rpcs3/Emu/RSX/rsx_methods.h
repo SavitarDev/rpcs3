@@ -995,8 +995,10 @@ namespace rsx
 			return decode<NV4097_SET_BEGIN_END>().primitive();
 		}
 
-		// The libgcm linked into ps2_emu.self binds its semaphore context DMA objects with handle 0, the objects
-		// lv1's driver creates for the partition; they are the semaphore area of the context's reports.
+		// The libgcm linked into ps2_emu.self binds the semaphore context DMA with handle 0, which in lv1's driver
+		// is the context's NV1_NULL object (class 0x30, lv1 4.93 0x214088); its semaphore objects have the handles
+		// 0x66606660 and 0x66616661 (0x2145a0..0x2145d8). PROOF OF CONCEPT: what the RSX does with semaphore methods
+		// through a null context DMA has no public description; handle 0 is taken as the default semaphore objects.
 		u32 semaphore_context_dma_406e() const
 		{
 			const u32 handle = decode<NV406E_SET_CONTEXT_DMA_SEMAPHORE>().context_dma();

@@ -1621,8 +1621,10 @@ namespace rsx
 		methods[GCM_SET_DRIVER_OBJECT]                    = nullptr;
 		methods[FIFO::FIFO_DRAW_BARRIER >> 2]             = nullptr;
 
-		// Subchannel 2, which the libgcm linked into ps2_emu.self initializes like the others (its object with
-		// handle 0, then the object's context methods). The emulator has no object there; its methods are accepted.
+		// Subchannel 2, which the libgcm linked into ps2_emu.self binds to the object with handle 0 and then sends
+		// that object's context methods. lv1's RSX driver makes that object for every context, class 0x30 (lv1 4.93
+		// 0x214088), NV1_NULL, which does nothing (envytools, PGRAPH overview): the methods are accepted and do
+		// nothing. Another object bound there has not been followed.
 		bind_array(0x4000 >> 2, 1, 0x2000 >> 2, nullptr);
 
 		bind_array(GCM_FLIP_HEAD, 1, 2, nullptr);
@@ -1656,6 +1658,13 @@ namespace rsx
 		// NV406E
 		bind(NV406E_SET_REFERENCE, nv406e::set_reference);
 		bind(NV406E_SEMAPHORE_ACQUIRE, nv406e::semaphore_acquire);
+		bind(0x4000 >> 2, [](context*, u32, u32 arg)
+		{
+			if (arg != 0)
+			{
+				fmt::throw_exception("RSX: object 0x%x bound to subchannel 2 (only lv1's NV1_NULL, handle 0, is followed)", arg);
+			}
+		});
 		bind(NV406E_SEMAPHORE_RELEASE, nv406e::semaphore_release);
 
 		// NV4097
