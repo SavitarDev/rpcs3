@@ -27,7 +27,7 @@ as the operating system of its own lv1 partition.
 | The bus between the EE and the IOP (SIF, the IOP's DMA channels 9 and 10, ICFG) | the bridge chip | bridge model + **your core** |
 | IOP (R3000A, its RAM, the BIOS's IOP modules, CDVD, pads, memory cards, USB, network) | software in ps2_emu, on the PPE | ps2_emu, unchanged |
 | SPU2 | ps2_emu code on an SPE | ps2_emu on an RPCS3 SPU |
-| CDVD drive | the PS3's BD drive, through lv1 storage | `lv1_bdvd.cpp`: a host drive or a folder |
+| CDVD drive | the PS3's BD drive, through lv1 storage | `lv1_bdvd.cpp`: a host drive, a folder or an image |
 | Video out | the GS's signal into the RSX's video input | `lv1_video_in_frame` (a proof of concept) |
 | Audio out | the RSX's audio block | `lv1.cpp` (a proof of concept) |
 

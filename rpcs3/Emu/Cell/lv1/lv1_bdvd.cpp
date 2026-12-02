@@ -10,6 +10,7 @@
 #include "util/asm.hpp"
 
 #include <cstring>
+#include <functional>
 #include <optional>
 
 #ifdef _WIN32
@@ -71,7 +72,7 @@ struct lv1_host_drive
 
 		if (GetDriveTypeA(root.c_str()) != DRIVE_CDROM)
 		{
-			bdvd_log.notice("'%s' is not an optical drive: the tray is empty", root);
+			bdvd_log.notice("'%s' is not an optical drive: no host drive holds the disc", root);
 			return nullptr;
 		}
 
@@ -267,24 +268,13 @@ namespace
 		return cnf ? system_cnf_boot_key(cnf.to_string()) : std::string{};
 	}
 
-	// The key of the SYSTEM.CNF in the root directory of the medium in a host drive, read through the drive's ISO 9660
+	// The key of the SYSTEM.CNF in the root directory of a disc whose sectors read reads, through the disc's ISO 9660
 	// file system (ECMA-119 8.4 and 9.1): the primary volume descriptor in sector 16, its root directory record at
 	// byte 156 (the extent at +2 and the data length at +10, both-endian fields read from their little-endian
 	// half), then the directory's records, each with its length in byte 0 and its file identifier at +33.
-	std::string host_disc_boot_key(lv1_host_drive& host)
+	std::string disc_boot_key(const std::function<bool(u32, u32, u8*)>& read)
 	{
 		const auto le32 = [](const u8* p) { return u32{p[0]} | u32{p[1]} << 8 | u32{p[2]} << 16 | u32{p[3]} << 24; };
-
-		const auto read = [&](u32 lba, u32 count, u8* out)
-		{
-			u8 read10[12]{0x28};
-			write_to_ptr<be_t<u32>>(read10, 2, lba);
-			write_to_ptr<be_t<u16>>(read10, 7, static_cast<u16>(count));
-
-			u64 status = 0;
-			u32 transferred = 0;
-			return host.send(read10, out, count * 2048, true, status, transferred) && !status && transferred == count * 2048;
-		};
 
 		std::vector<u8> pvd(2048);
 
@@ -352,7 +342,37 @@ namespace
 		return {};
 	}
 
-	constexpr u64 illegal_lba =lv1_atapi_check_condition(0x05, 0x21, 0x00); // LOGICAL BLOCK ADDRESS OUT OF RANGE
+	// The same for the medium in a host drive, its sectors read with READ(10)
+	std::string host_disc_boot_key(lv1_host_drive& host)
+	{
+		return disc_boot_key([&](u32 lba, u32 count, u8* out)
+		{
+			u8 read10[12]{0x28};
+			write_to_ptr<be_t<u32>>(read10, 2, lba);
+			write_to_ptr<be_t<u16>>(read10, 7, static_cast<u16>(count));
+
+			u64 status = 0;
+			u32 transferred = 0;
+			return host.send(read10, out, count * 2048, true, status, transferred) && !status && transferred == count * 2048;
+		});
+	}
+
+	// The same for a disc the model holds (a folder made into a volume, or an image)
+	std::string model_disc_boot_key(lv1_folder_disc& disc)
+	{
+		return disc_boot_key([&](u32 lba, u32 count, u8* out)
+		{
+			if (u64{lba} + count > disc.sectors())
+			{
+				return false;
+			}
+
+			disc.read(lba, count, out);
+			return true;
+		});
+	}
+
+	constexpr u64 illegal_lba = lv1_atapi_check_condition(0x05, 0x21, 0x00); // LOGICAL BLOCK ADDRESS OUT OF RANGE
 	constexpr u64 illegal_opcode = lv1_atapi_check_condition(0x05, 0x20, 0x00); // INVALID COMMAND OPERATION CODE
 
 	// A drive holding the disc made from a folder: the commands ps2_emu sends to a PlayStation 2 DVD (as the
@@ -447,19 +467,47 @@ namespace
 		}
 		case 0xad: // READ DISC STRUCTURE
 		{
-			// Format 0, the physical format information (MMC-5 6.22.3.2.1): its first bytes as the drive gave them
-			// for a PlayStation 2 DVD (book type and version, disc size and rate, layers and type), the
-			// data area from physical sector 0x30000 to the volume's last
-			if (packet[7] != 0)
+			// Format 0, the physical format information (MMC-5 6.22.3.2.1) of the layer packet byte 6 names. ps2_emu
+			// asks for layer 0 (0x24ea0..0x24ee0), takes the number of layers from byte 6 and the data area from
+			// bytes 8..15 (0x24ef8..0x24f68) and passes the 17 bytes from byte 4 on to the PlayStation 2 side.
+			if (packet[7] != 0 || packet[6] > (disc.layer1_start() ? 1 : 0))
 			{
 				return lv1_atapi_check_condition(0x05, 0x24, 0x00);
 			}
 
 			if (to_host && size >= 4 + 16)
 			{
-				const u32 end = static_cast<u32>(0x30000 + sectors - 1);
-				const u8 reply[4 + 16]{0x08, 0x02, 0, 0, 0x25, 0x0f, 0x02, 0x00, 0x00, 0x03, 0x00, 0x00,
-					0x00, static_cast<u8>(end >> 16), static_cast<u8>(end >> 8), static_cast<u8>(end), 0, 0, 0, 0};
+				u8 reply[4 + 16]{0x08, 0x02};
+
+				if (!disc.image())
+				{
+					// The disc made from a folder: the first bytes as the host drive gave them for a PlayStation 2
+					// DVD (book type and version, disc size and rate, layers and type), the data area from physical
+					// sector 0x30000 to the volume's last
+					const u8 head[4]{0x25, 0x0f, 0x02, 0x00};
+					std::memcpy(reply + 4, head, 4);
+				}
+				else
+				{
+					// An image: the values ECMA-267 (13.1) gives a read-only disc, book type DVD-ROM part version 1,
+					// a 120 mm disc at 10.08 Mbit/s, an embossed layer, 0.267 um a bit on a disc with one layer and
+					// 0.293 um on one with two, a 0.74 um track pitch.
+					// APPROXIMATION: an image does not record the disc's track path. A disc with two layers is
+					// reported with parallel track paths (byte 6 bit 4 clear), each layer's data area beginning at
+					// physical sector 0x30000 (ECMA-267 14.2), as PCSX2 reports an image; a disc pressed with an
+					// opposite track path reports bit 4 set and numbers layer 1's sectors from the complement of
+					// layer 0's last.
+					const u8 head[4]{0x01, 0x02, static_cast<u8>(disc.layer1_start() ? 0x21 : 0x01), static_cast<u8>(disc.layer1_start() ? 0x10 : 0x00)};
+					std::memcpy(reply + 4, head, 4);
+				}
+
+				// The data area of the layer: from physical sector 0x30000 to its last
+				const u64 layer_sectors = !disc.layer1_start() ? sectors : packet[6] ? sectors - disc.layer1_start() : disc.layer1_start();
+				const u32 end = static_cast<u32>(0x30000 + layer_sectors - 1);
+				reply[9] = 0x03;
+				reply[13] = static_cast<u8>(end >> 16);
+				reply[14] = static_cast<u8>(end >> 8);
+				reply[15] = static_cast<u8>(end);
 				std::memcpy(data, reply, sizeof(reply));
 			}
 
@@ -494,18 +542,30 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 		// What the disc is, read from its file system before the drive is opened past it
 		const std::string path = ps2disc_path();
 		drive.boot_key = folder_boot_key(path);
+		drive.host = lv1_host_drive::open(path);
+
+		// A folder holding a disc image: the disc the image holds, its SYSTEM.CNF read from its volume
+		if (!drive.host && drive.boot_key.empty())
+		{
+			if (auto image = lv1_folder_disc::open_image(path))
+			{
+				drive.boot_key = model_disc_boot_key(*image);
+
+				if (drive.boot_key == "BOOT2")
+				{
+					drive.folder = std::move(image);
+				}
+			}
+		}
+		// A folder holding a PlayStation 2 disc's files: the disc made from it
+		else if (!drive.host && drive.boot_key == "BOOT2")
+		{
+			drive.folder = lv1_folder_disc::open(path);
+		}
 
 		if (drive.boot_key.empty())
 		{
 			bdvd_log.warning("'%s' holds no SYSTEM.CNF naming BOOT or BOOT2 (%s)", path, fs::g_tls_error);
-		}
-
-		drive.host = lv1_host_drive::open(path);
-
-		// A folder holding a PlayStation 2 disc's files: the disc made from it
-		if (!drive.host && drive.boot_key == "BOOT2")
-		{
-			drive.folder = lv1_folder_disc::open(path);
 		}
 	}
 
@@ -516,9 +576,10 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 		// in bytes 6..9. 2064 bytes is a DVD data frame (ECMA-267 16): the ID (the sector information byte and
 		// the 24-bit physical sector number), the IED, CPR_MAI (6 bytes), the 2048 bytes of user data and the EDC.
 		// PROOF OF CONCEPT: a host drive does not have the command, so the user data is read with READ(10) (or
-		// from the disc made from a folder) and the frame put around it: the physical sector number is the address
-		// plus 0x30000, where the data area of a single-layer disc begins (ECMA-267 14.2), the information byte
-		// 0x20 for layer 0 (what PCSX2 also gives), and the IED, CPR_MAI and EDC are left 0.
+		// from the disc the model holds) and the frame put around it: the physical sector number is the address
+		// plus 0x30000, where the data area of a layer begins (ECMA-267 14.2), the information byte 0x20 for layer
+		// 0 (what PCSX2 also gives), and the IED, CPR_MAI and EDC are left 0. A host drive's disc is taken to have
+		// one layer.
 		const u32 lba = u32{packet[2]} << 24 | u32{packet[3]} << 16 | u32{packet[4]} << 8 | packet[5];
 		const u32 count = u32{packet[6]} << 24 | u32{packet[7]} << 16 | u32{packet[8]} << 8 | packet[9];
 
@@ -562,11 +623,17 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 			}
 		}
 
+		// On a disc with two layers (an image, see READ DISC STRUCTURE), a sector of layer 1 has bit 0 of the
+		// information byte set (ECMA-267 16.2, the layer number) and its physical sector number counted from
+		// 0x30000 again
+		const u64 layer1 = drive.folder ? drive.folder->layer1_start() : 0;
+
 		for (u32 i = 0; i < count; i++)
 		{
 			u8* frame = data + u64{i} * 2064;
-			const u32 psn = lba + i + 0x30000;
-			frame[0] = 0x20;
+			const bool second = layer1 && lba + i >= layer1;
+			const u32 psn = static_cast<u32>(lba + i - (second ? layer1 : 0) + 0x30000);
+			frame[0] = second ? 0x21 : 0x20;
 			frame[1] = static_cast<u8>(psn >> 16);
 			frame[2] = static_cast<u8>(psn >> 8);
 			frame[3] = static_cast<u8>(psn);

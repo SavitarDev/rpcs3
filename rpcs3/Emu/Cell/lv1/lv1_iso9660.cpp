@@ -2,8 +2,10 @@
 #include "lv1_iso9660.h"
 
 #include "Utilities/File.h"
+#include "Utilities/StrUtil.h"
 
 #include <map>
+#include <optional>
 #include <mutex>
 
 LOG_CHANNEL(iso_log, "lv1_iso9660");
@@ -398,4 +400,126 @@ std::shared_ptr<lv1_folder_disc> lv1_folder_disc::open(const std::string& path)
 	}
 
 	return std::make_shared<folder_disc>(root);
+}
+
+namespace
+{
+	struct image_disc final : lv1_folder_disc
+	{
+		fs::file file;
+		std::mutex mutex;
+		u64 count = 0;
+		u64 layer1 = 0;
+
+		u64 sectors() const override
+		{
+			return count;
+		}
+
+		u64 layer1_start() const override
+		{
+			return layer1;
+		}
+
+		bool image() const override
+		{
+			return true;
+		}
+
+		void read(u64 lba, u32 sectors, u8* out) override
+		{
+			std::memset(out, 0, u64{sectors} * sector_size);
+
+			if (lba >= count)
+			{
+				return;
+			}
+
+			const u64 size = std::min<u64>(sectors, count - lba) * sector_size;
+
+			std::lock_guard lock(mutex);
+
+			if (file.read_at(lba * sector_size, out, size) != size)
+			{
+				iso_log.error("Image: reading %u sectors from 0x%x failed (%s)", sectors, lba, fs::g_tls_error);
+			}
+		}
+
+		// A primary volume descriptor (ECMA-119 8.4: type 1, "CD001") in the sector at lba, and the volume
+		// space size it gives (byte 80, the little-endian half of a both-endian field)
+		std::optional<u32> volume_size(u64 lba)
+		{
+			u8 pvd[sector_size];
+			read(lba, 1, pvd);
+
+			if (pvd[0] != 1 || std::memcmp(pvd + 1, "CD001", 5) != 0)
+			{
+				return std::nullopt;
+			}
+
+			return u32{pvd[80]} | u32{pvd[81]} << 8 | u32{pvd[82]} << 16 | u32{pvd[83]} << 24;
+		}
+	};
+}
+
+std::shared_ptr<lv1_folder_disc> lv1_folder_disc::open_image(const std::string& path)
+{
+	if (path.empty() || !fs::is_dir(path) || fs::is_file(path + "/SYSTEM.CNF"))
+	{
+		return nullptr;
+	}
+
+	std::string image;
+
+	for (const auto& entry : fs::dir(path))
+	{
+		if (!entry.is_directory && entry.name.size() > 4 && fmt::to_lower(entry.name.substr(entry.name.size() - 4)) == ".iso")
+		{
+			if (!image.empty())
+			{
+				iso_log.error("'%s' holds more than one disc image ('%s', '%s')", path, image, entry.name);
+				return nullptr;
+			}
+
+			image = entry.name;
+		}
+	}
+
+	if (image.empty())
+	{
+		return nullptr;
+	}
+
+	auto disc = std::make_shared<image_disc>();
+	const std::string file = path + (path.back() == '/' || path.back() == '\\' ? "" : "/") + image;
+
+	if (!disc->file.open(file))
+	{
+		iso_log.error("Image '%s' could not be opened (%s)", file, fs::g_tls_error);
+		return nullptr;
+	}
+
+	if (disc->file.size() % sector_size)
+	{
+		iso_log.error("Image '%s' is not whole 2048-byte sectors (0x%x bytes)", file, disc->file.size());
+		return nullptr;
+	}
+
+	disc->count = disc->file.size() / sector_size;
+
+	const auto layer0 = disc->volume_size(16);
+
+	if (!layer0)
+	{
+		iso_log.error("Image '%s' has no ISO 9660 volume (no primary volume descriptor in sector 16)", file);
+		return nullptr;
+	}
+
+	if (*layer0 < disc->count && disc->volume_size(*layer0))
+	{
+		disc->layer1 = *layer0;
+	}
+
+	iso_log.notice("Disc image '%s': %u sectors, %s", file, disc->count, disc->layer1 ? fmt::format("two layers, layer 1 from sector %u", disc->layer1) : std::string("one layer"));
+	return disc;
 }

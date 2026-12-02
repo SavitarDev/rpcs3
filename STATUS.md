@@ -22,7 +22,7 @@ it. ps2_emu is everything around the chip.
 | Hypervisor | lv1 | the lv1 model (`rpcs3/Emu/Cell/lv1/lv1.cpp`) |
 | PS2 system software (IOP, SPU2, CDVD, pads, memory cards, video and audio output) | `ps2_emu.self` on the PPE and the SPEs | the same `ps2_emu.self`, unmodified, on RPCS3's PPU and SPU |
 | EE, GS, RDRAM | the EE+GS chip behind the PS2 bridge | an emulator core in a shared library, loaded by the bridge model (`ps2_bridge.cpp`) |
-| Disc | the BD drive | a host optical drive or a folder (`lv1_bdvd.cpp`) |
+| Disc | the BD drive | a host optical drive, a folder or a disc image (`lv1_bdvd.cpp`) |
 | Video and audio | the RSX's video input and audio block | models of both in `lv1.cpp`, into RPCS3's renderer and audio backend |
 | Pad | a DualShock 3 on USB or Bluetooth | a modelled DualShock 3 on a USB port, fed by RPCS3's pad handlers |
 
@@ -52,7 +52,8 @@ The addresses cited are those of the 4.93 images. No other firmware version is h
 2. Put an EE+GS core next to the emulator as `ps2_chip.dll` (`PS2_CORE_INTEGRATION.md`). Without one the boot
    stops where ps2_emu enables the bridge.
 3. Point `/dev_ps2disc/` (Virtual File System settings, or `vfs.yml`) at a PS2 disc: the root of a host optical
-   drive holding the disc (`D:/`, Windows only), or a folder holding the disc's files.
+   drive holding the disc (`D:/`, Windows only), a folder holding the disc's files, or a folder holding a disc
+   image (one `.iso` file, both layers of a dual-layer DVD, and no SYSTEM.CNF).
 4. Boot `dev_flash/ps2emu/ps2_emu.self`. The "PS2 Emulator" tab of the settings chooses how the core runs and
    whether ps2_emu's IOP core is interpreted or compiled.
 
@@ -76,7 +77,7 @@ Tested with a PCSX2-based core (kept outside this repository) and one game, Pers
 - ps2_emu boots and starts its PS2 emulation, the BIOS runs, the disc is recognised, and the game runs at
   speed in the scenes tried (menus, the opening movie, the first hours' locations).
 - Video through ps2_emu's own RSX pipeline, audio through RPCS3's audio backend, a DualShock 3 through RPCS3's
-  pad handlers, the disc from a host drive or from a folder.
+  pad handlers, the disc from a host drive, a folder or a disc image.
 - ps2_emu's own notices (its fonts come from `dev_flash`).
 - Memory cards (see "The disk"): ps2_emu lists the XMB's cards, the card is assigned to a slot, the game saves
   to it and loads the save back, and the XMB shows the saves.

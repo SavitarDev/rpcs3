@@ -20,7 +20,8 @@ struct lv1_folder_disc;
 // medium is in"): lv1 hands the packet to the BD drive, so the truthful answer about a real disc is the one a real
 // drive gives. When it is a folder holding a PlayStation 2 disc's files, the disc is that folder made into an ISO
 // 9660 volume (lv1_iso9660.h) and the drive answers the commands ps2_emu sends as a drive holding a PlayStation 2
-// DVD. Otherwise the tray is empty.
+// DVD; a folder holding a disc image (one ".iso" file and no SYSTEM.CNF) holds the disc in that image, both
+// layers of a disc with two. Otherwise the tray is empty.
 struct lv1_bdvd
 {
 	// Mode page 0x1a (Power Condition) as MODE SELECT last set it, from byte 2 on: the Idle and Standby bits
@@ -31,7 +32,7 @@ struct lv1_bdvd
 	std::shared_ptr<lv1_host_drive> host;
 	bool host_checked = false;
 
-	// The disc made from a folder, when /dev_ps2disc is one
+	// The disc made from a folder, or the disc in an image the folder holds
 	std::shared_ptr<lv1_folder_disc> folder;
 
 	// The SYSTEM.CNF key of the disc in the tray: "BOOT2" for a PlayStation 2 disc, "BOOT" for a PlayStation one

@@ -34,8 +34,8 @@ Under `rpcs3/Emu/Cell/lv1/` unless a path is given:
 | `lv1_gpu.h`, `lv1_gpu.cpp` | the RSX calls served by the emulator's `sys_rsx` |
 | `lv1_usb.h`, `lv1_usb.cpp` | the OHCI and EHCI host controllers |
 | `lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp` | the two USB devices: a DualShock 3 and the Bluetooth module |
-| `lv1_bdvd.h`, `lv1_bdvd.cpp` | the BD drive: its own answers, a host optical drive, a folder |
-| `lv1_iso9660.h`, `lv1_iso9660.cpp` | the ISO 9660 volume a folder is served as |
+| `lv1_bdvd.h`, `lv1_bdvd.cpp` | the BD drive: its own answers, a host optical drive, a folder, an image |
+| `lv1_iso9660.h`, `lv1_iso9660.cpp` | the ISO 9660 volume a folder is served as; a disc image |
 | `lv1_flash.h`, `lv1_flash.cpp` | the flash's region 2, made from `/dev_flash` |
 | `ps2_bridge.h`, `ps2_bridge.cpp` | the PS2 bridge and the loading of the EE+GS core |
 | `ps2_chip_interface.h` | the interface an EE+GS core implements (MIT) |
@@ -659,8 +659,8 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   15 ILLEGAL; a request of the partition that is done gives its status and frees the tag, anything else is
   NO_ENTRY. ps2_emu's CDVD calls it from its interrupt handler (0x222cc) and waits for bit 0x4000 of its event
   flags (0x22254).
-- The disc: `/dev_ps2disc/` of vfs.yml names the root of a host optical drive (`D:/`) or a folder of a disc's
-  files (see "Proof of concept", "Storage").
+- The disc: `/dev_ps2disc/` of vfs.yml names the root of a host optical drive (`D:/`), a folder of a disc's
+  files, or a folder holding one disc image (`.iso`) and no SYSTEM.CNF (see "Proof of concept", "Storage").
 
 ### The disk (`lv1_disk.cpp`, `lv1_ufs2.cpp`)
 
@@ -917,7 +917,15 @@ none of them should be read as a description of the console.
   profile is reported as Sony's 0xff61/0xff60 when the disc's SYSTEM.CNF names BOOT2; a folder is served as a
   synthetic ISO 9660 volume whose file placement is the model's (`lv1_iso9660.cpp`). The drive's raw read 0xD1
   (2064-byte DVD data frames, ps2_emu 0x22b78) is put together from READ(10): ID 0x20 and the sector number plus
-  0x30000, the IED, CPR_MAI and EDC left 0.
+  0x30000, the IED, CPR_MAI and EDC left 0; a host drive's disc is taken to have one layer.
+- **Disc image** (`lv1_iso9660.cpp`): the sectors of both layers in order. A second primary volume descriptor
+  right after layer 0's volume (its size at byte 80 of the descriptor in sector 16) marks layer 1's start.
+  READ DISC STRUCTURE format 0 reports a read-only disc with ECMA-267's values (0x01, 0x02, layers, density)
+  and the layer's data area from 0x30000; ps2_emu takes the number of layers and the data area from it
+  (0x24ef8..0x24f68) and passes 17 bytes on to the PS2 side. A layer 1 sector's frame has ID 0x21 and its number
+  counted from 0x30000 again. The image does not record the track path: two layers are reported with parallel
+  track paths (APPROXIMATION, as PCSX2 reports an image). Gran Turismo 4 (SCUS-97328, layer 1 from sector
+  1 317 056) boots from an image and plays its demo race, reading layer 1.
 
 ### USB devices (`lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`)
 
