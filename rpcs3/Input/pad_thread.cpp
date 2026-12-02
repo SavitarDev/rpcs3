@@ -449,7 +449,8 @@ void pad_thread::operator()()
 {
 	Init();
 
-	const bool is_vsh = Emu.IsVsh();
+	// The VSH and ps2_emu have their own menu on the PS button: the home menu would open over it
+	const bool system_menu = Emu.IsVsh() || Emu.IsGuestOs();
 
 	pad::g_reset = false;
 	pad::g_started = true;
@@ -675,7 +676,7 @@ void pad_thread::operator()()
 		}
 
 		// Handle home menu if requested
-		if (!is_vsh && !m_home_menu_open && Emu.IsRunning())
+		if (!system_menu && !m_home_menu_open && Emu.IsRunning())
 		{
 			bool ps_button_pressed = false;
 

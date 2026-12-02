@@ -2741,8 +2741,7 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 
 			// The PlayStation 2 emulators are not processes: lv1 unloads the GameOS and boots them as the
 			// operating system of the partition, with no lv2 underneath to load modules or pass arguments.
-			const auto& self_info = g_ps3_process_info.self_info;
-			booting_guest_os = self_info.valid && lv1_is_guest_os(self_info.prog_id_hdr.program_authority_id, self_info.prog_id_hdr.program_type);
+			booting_guest_os = IsGuestOs();
 
 			if (booting_guest_os)
 			{
@@ -5078,6 +5077,13 @@ bool Emulator::IsVsh()
 	const auto process = &g_ps3_process_info;
 
 	return process->self_info.valid && (process->self_info.prog_id_hdr.program_authority_id == 0x10700005FF000001L); // VSH.self ID
+}
+
+bool Emulator::IsGuestOs()
+{
+	const auto& self_info = g_ps3_process_info.self_info;
+
+	return self_info.valid && lv1_is_guest_os(self_info.prog_id_hdr.program_authority_id, self_info.prog_id_hdr.program_type);
 }
 
 bool Emulator::IsValidSfb(const std::string& path)

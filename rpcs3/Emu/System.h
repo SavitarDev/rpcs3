@@ -462,6 +462,9 @@ public:
 	friend void init_fxo_for_exec(utils::serial*, bool);
 
 	static bool IsVsh();
+
+	// Whether the booted image is one lv1 runs as a partition's operating system (ps2_emu.self)
+	static bool IsGuestOs();
 	static bool IsValidSfb(const std::string& path);
 
 	static void SaveSettings(std::string_view settings, const std::string& title_id);
