@@ -177,20 +177,18 @@ what a core of yours has to do too:
 - **PCSX2's event scheduling.** With no IOP event pending, `iopEventTest` has to schedule the next look at the
   IOP a short way ahead (PCSX2's `iopWaitCycles`, 384 IOP cycles): the EE's event test converts the distance
   to EE cycles in an `int`, and a far one overflows there into an event test every 48 EE cycles.
-- **A pause between the IOP's reply and the EE's next command (proof of concept).** Here the IOP side needs
-  about 1 ms of host time for one SIF exchange, measured with Persona 3 FES: some 200 microseconds before
-  ps2_emu's IOP takes the interrupt of the command (an External interrupt waits until the compiled IOP core
-  returns to the interpreter, see `lv1.md`), then some 25 register accesses, each a message to the "sif" SPU
-  program and back. The EE, at the console's clock, sends its next command about 120 microseconds after the
-  reply. Persona 3 FES asks sdrdrv (RPC 0x90f0) again as soon as it answers, some 850 times a second, which
-  keeps the IOP's higher-priority RPC server thread busy for good: the lower-priority threads the game waits
-  for (libsd's tick, ADX streaming) never run, and the game never turns its display on (both read circuits of
-  the PCRTC stay off; the screen stays on the last picture of the PS2 logo while the sound goes on). The
-  reference core therefore holds back the IOP's interrupt for the end of a SIF1 transfer until 500
-  microseconds after the IOP started its last SIF0 one; the EE goes on meanwhile. (An earlier version stopped
-  the EE thread for the gap instead, which held the game at 45 frames a second where it runs at 60.) On the console, where the game runs, the IOP has to be idle again before the next
-  command comes, so it answers faster than here; how fast has not been measured there. Taking the pause out
-  needs the IOP side's exchange to get that fast here.
+- **The IOP side has to answer fast enough.** Persona 3 FES asks sdrdrv (RPC 0x90f0) again as soon as it
+  answers, and the EE, at the console's clock, sends its next command about 120 microseconds after the reply.
+  If one SIF exchange (the IOP taking the command's interrupt, some 30 register accesses, each a message to
+  the "sif" SPU program and back, then the reply) takes longer than that, the IOP's higher-priority RPC server
+  thread is busy for good: the lower-priority threads the game waits for (libsd's tick, ADX streaming) never
+  run, and the game never turns its display on (both read circuits of the PCRTC stay off; the screen stays on
+  the last picture of the PS2 logo while the sound goes on). Two things on RPCS3's side make it fast enough:
+  an External interrupt sends ps2_emu's compiled IOP core back to the interpreter at once (it used to wait for
+  the core to leave its compiled code, some 200 microseconds), and the "sif" program's SPU thread polls its
+  mailbox for some 15 microseconds before it sleeps (a wake-up from a sleep took some microseconds per
+  access). The reference core needs no pause of its own between the IOP's reply and the EE's next command,
+  which earlier versions had.
 - How close the two clocks come to the console's has not been measured. The interface has
   `ps2_chip_run(cycles)` for a host that would drive the EE by cycles instead; nothing calls it.
 

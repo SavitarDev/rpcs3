@@ -5694,6 +5694,17 @@ s64 spu_thread::get_ch_value(u32 ch)
 				// after 50 us for the events, which do not wake a thread outside their own channel
 				const u32 old = utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0].load();
 
+				// The PPE's next request usually comes within microseconds: the thread polls for some 15 us before it
+				// sleeps. Woken from a sleep, it takes some microseconds of host time to reach the request, and ps2_emu's
+				// IOP makes every register access of the PS2 bridge through this program, some 30 for each SIF
+				// exchange: at that cost a game that asks an IOP RPC server again as soon as it answers (Persona 3 FES
+				// and sdrdrv) kept the IOP's higher-priority server thread busy for good, and the lower-priority threads
+				// the game waits for did not run (it never turned its display on). The SPE itself waits in its rdch.
+				for (u32 i = 0; i < 200 && !ch_in_mbox.get_count() && !is_stopped(); i++)
+				{
+					utils::busy_wait(300);
+				}
+
 				if (!ch_in_mbox.get_count())
 				{
 					thread_ctrl::wait_on(utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0], old, 50);

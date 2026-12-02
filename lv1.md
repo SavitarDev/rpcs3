@@ -985,5 +985,6 @@ ps2_emu's IOP.
   (interrupts taken while stalled on SPU_RdInMbox, SPU_RdEventStat readable while an event is pending, stale
   barrier masks) follow the Cell BE documentation as far as it was read and are limited to lv1's logical SPEs.
 - The LLVM "island" (`ppu_compile_supervisor_island`) compiles ps2_emu's IOP core (0x4aa78..0x4d16c of 4.93).
-  Inside it storage protection is not checked and an External interrupt waits until the island next returns to
-  the interpreter. The Decrementer is looked at every 256 instructions.
+  Inside it storage protection is not checked. An External interrupt sends the thread back to the interpreter at
+  the next function's entry (the notification flag, `update_external_line`), where it is taken between two
+  instructions; the Decrementer is only looked at in the interpreter, every 256 instructions.

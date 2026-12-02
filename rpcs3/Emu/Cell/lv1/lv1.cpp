@@ -1477,6 +1477,12 @@ namespace
 			if (ppu->supervisor->external_pending.exchange(pending) != static_cast<u32>(pending) && pending)
 			{
 				ppu->supervisor->external_pending.notify_one();
+
+				// The thread may be in the compiled island (ppu_compile_supervisor_island), which looks at its state at
+				// each function's entry and not at the External condition: the notification flag sends it back to the
+				// interpreter, which clears the flag and takes the interrupt between two instructions, as the
+				// processor does
+				ppu->state += cpu_flag::notify;
 			}
 		}
 	}

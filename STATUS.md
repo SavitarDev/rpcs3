@@ -120,12 +120,11 @@ The complete lists are at the end of `lv1.md`. The ones that matter most for goi
 2. **The RSX's video input.** ps2_emu points the capture at a destination per field parity, which the model
    follows; the block's own timing (when a field is captured against the line counter ps2_emu reads) is not
    modelled, and PAL and progressive signals are not followed.
-3. **The IOP side's speed.** One SIF exchange takes ps2_emu's IOP about 1 ms of host time here. A game that
-   asks an IOP RPC server again as soon as it answers then starves the IOP's other threads and never turns its
-   display on (on the console, where it runs, the IOP has to answer faster); the reference core holds the EE's
-   next command back with a pause (a proof of concept, "Timing" in `PS2_CORE_INTEGRATION.md`). What the time goes into: the External
-   interrupt waiting for the compiled IOP core to return to the interpreter, and each register access being a
-   round trip to an SPU program through RPCS3's threads.
+3. **The IOP side's speed.** Each register access of ps2_emu's IOP is a round trip to an SPU program through
+   RPCS3's threads, some 30 for each SIF exchange. A game that asks an IOP RPC server again as soon as it
+   answers needs the exchange done before the EE's next command, or the IOP's other threads starve and the game
+   never turns its display on ("Timing" in `PS2_CORE_INTEGRATION.md`). It is fast enough with Persona 3 FES
+   now; a slower host may not be.
 4. **The clock.** The EE is held to the host's clock and ps2_emu's IOP runs as fast as RPCS3 runs it; how close
    that comes to the console's timing between the two has not been measured.
 5. **lparmgr's services**, which are answered by hand. Running lv1's own lparmgr image would replace them.
