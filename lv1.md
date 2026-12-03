@@ -958,8 +958,12 @@ ps2_emu's IOP.
   an I/O address (an inference). What is still the model's: the sample layout (8 channels, blocks of 64 frames,
   16-bit big-endian, 48 kHz) and the silent buffer at I/O 0x20004200, read from what the SPU2 program sends;
   only serial output 0 is played, an S/PDIF request is over at once; a request's KICK bit is kept for the time
-  its samples take; an output runs (ASORUN, SPORUN) as soon as it is enabled; the program is paced with signal
-  notification 2 = 0x101 while the host's queue is below 2048 frames.
+  its samples take; an output runs (ASORUN, SPORUN) as soon as it is enabled; the program is told of each
+  buffer the FIFO takes with signal notification 2 = 0x101, one every 256 frames of real time from when a buffer
+  is waiting. The host's queue does not pace the takes: when the signals followed the host device's reads, two
+  came a millisecond apart and the program sent buffers its mixer had not filled yet (silences of 1 to 5 ms in
+  Gran Turismo 4's opening). The drift of the host device's clock is taken up in its queue, a frame dropped or
+  played twice outside 1024..4096 frames.
   How the console signals it, as far as followed: no PPE store reaches that register. ps2_emu maps the page of
   the SPU2 SPE's problem state that holds signal notification 2 (+0x1c000) at I/O address 0x30000000
   (`put_iopte`, ps2_emu.elf 0x4088c..0x408c0; SPU_Cfg has both signals in OR mode). It then programs an RSX

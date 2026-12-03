@@ -1916,8 +1916,14 @@ namespace
 		static constexpr u32 block_frames = 64;
 		static constexpr u32 silent_source = 0x20004200;
 
-		// The frames waiting to be played below which the SPE is told of a buffer taken (eight requests' worth)
-		static constexpr u32 queue_frames = 2048;
+		// A request of 4096 bytes: the frames the FIFO takes at a time, and how long it plays them (5333.33 us)
+		static constexpr u32 request_frames = 256;
+
+		// The host's audio device keeps a clock of its own, which drifts from the emulator's: the queue the device
+		// plays from grows or shrinks by a few frames a second. Outside these bounds (in frames) a frame of each
+		// buffer queued is dropped or played twice; within them the queue only moves with the backend's reads.
+		static constexpr u32 queue_low_frames = 1024;
+		static constexpr u32 queue_high_frames = 4096;
 
 		std::shared_ptr<AudioBackend> backend;
 		bool backend_failed = false;
@@ -1925,7 +1931,9 @@ namespace
 		std::deque<s16> samples; // interleaved left and right, for the backend
 		std::array<u64, 32> done_at{}; // per channel, when its request is over (0: none pending)
 		u32 spu_id = 0; // the SPE that makes the requests
-		u32 pending_signals = 0; // buffers taken that the SPE has not been told of yet
+		u32 pending_signals = 0; // buffers sent that the FIFO has not taken yet
+		u64 take_origin = 0; // the time of the FIFO's first take since it last ran dry, and the takes since then
+		u64 takes = 0;
 
 		lv1_audio_out() = default;
 		lv1_audio_out(const lv1_audio_out&) = delete;
@@ -1995,8 +2003,11 @@ namespace
 	// signal is in OR mode. See lv1.md, "RSX registers, audio and video".
 	// PROOF OF CONCEPT: which hardware event each source is has no public description, so the unit is not
 	// modelled. The model signals 0x101 (the entries of sources 4..7 and 16, 0x100 and 0x1) for every buffer
-	// taken, once the queue the host plays from holds less than queue_frames, so that queue paces the program
-	// as the FIFO would.
+	// taken, and the FIFO takes one every request_frames of real time, as it plays them, from when a buffer is
+	// waiting. The queue the host plays from does not pace it: the host's audio device reads in pieces of its own
+	// size, and when the signals followed those reads the program was told of two buffers taken a millisecond
+	// apart and sent the next one before its mixer had filled it: the movie of Gran Turismo 4's opening lost 1 to
+	// 5 ms of its sound to silence about three times a second.
 	struct lv1_audio_thread
 	{
 		void operator()()
@@ -2032,11 +2043,30 @@ namespace
 						out.samples.erase(out.samples.begin(), out.samples.begin() + played);
 					}
 
-					if (!out.pending_signals || out.samples.size() >= lv1_audio_out::queue_frames * 2)
+					if (!out.pending_signals)
 					{
 						continue;
 					}
 
+					// The time of the next take. A FIFO that ran dry, or a thread held up for more than a few
+					// requests (the emulator paused), starts again from now.
+					const auto take_time = [&]()
+					{
+						return out.take_origin + out.takes * lv1_audio_out::request_frames * 1'000'000 / lv1_audio_out::sample_rate;
+					};
+
+					if (!out.take_origin || now > take_time() + 50'000)
+					{
+						out.take_origin = now;
+						out.takes = 0;
+					}
+
+					if (now < take_time())
+					{
+						continue;
+					}
+
+					out.takes++;
 					out.pending_signals--;
 					spu_id = out.spu_id;
 				}
@@ -2188,12 +2218,31 @@ namespace
 		// The front pair of each block of 64 frames of 8 channels
 		constexpr u32 block_samples = lv1_audio_out::block_frames * lv1_audio_out::channels;
 
+		// The host's device drifts from the emulator's clock (queue_low_frames): a frame dropped or played twice
+		const usz queued_frames = out.samples.size() / 2;
+
 		for (u32 block = 0; block < frames / lv1_audio_out::block_frames; block++)
 		{
 			for (u32 i = 0; i < lv1_audio_out::block_frames; i++)
 			{
 				out.samples.push_back(sample(block * block_samples + i));
 				out.samples.push_back(sample(block * block_samples + lv1_audio_out::block_frames + i));
+			}
+		}
+
+		if (out.backend && frames >= lv1_audio_out::block_frames)
+		{
+			if (queued_frames > lv1_audio_out::queue_high_frames)
+			{
+				out.samples.pop_back();
+				out.samples.pop_back();
+			}
+			else if (queued_frames < lv1_audio_out::queue_low_frames)
+			{
+				const s16 l = out.samples[out.samples.size() - 2];
+				const s16 r = out.samples.back();
+				out.samples.push_back(l);
+				out.samples.push_back(r);
 			}
 		}
 	}
