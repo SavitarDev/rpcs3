@@ -464,34 +464,52 @@ namespace
 
 std::shared_ptr<lv1_folder_disc> lv1_folder_disc::open_image(const std::string& path)
 {
-	if (path.empty() || !fs::is_dir(path) || fs::is_file(path + "/SYSTEM.CNF"))
+	const auto is_image = [](std::string_view name)
 	{
-		return nullptr;
+		return name.size() > 4 && fmt::to_lower(name.substr(name.size() - 4)) == ".iso";
+	};
+
+	// The image itself (vfs.yml ends every path with a separator)
+	std::string file = path;
+
+	while (!file.empty() && (file.back() == '/' || file.back() == '\\'))
+	{
+		file.pop_back();
 	}
 
-	std::string image;
-
-	for (const auto& entry : fs::dir(path))
+	if (!is_image(file) || !fs::is_file(file))
 	{
-		if (!entry.is_directory && entry.name.size() > 4 && fmt::to_lower(entry.name.substr(entry.name.size() - 4)) == ".iso")
+		// A folder holding one image and no SYSTEM.CNF
+		if (path.empty() || !fs::is_dir(path) || fs::is_file(path + "/SYSTEM.CNF"))
 		{
-			if (!image.empty())
-			{
-				iso_log.error("'%s' holds more than one disc image ('%s', '%s')", path, image, entry.name);
-				return nullptr;
-			}
-
-			image = entry.name;
+			return nullptr;
 		}
-	}
 
-	if (image.empty())
-	{
-		return nullptr;
+		std::string image;
+
+		for (const auto& entry : fs::dir(path))
+		{
+			if (!entry.is_directory && is_image(entry.name))
+			{
+				if (!image.empty())
+				{
+					iso_log.error("'%s' holds more than one disc image ('%s', '%s'): name the image itself", path, image, entry.name);
+					return nullptr;
+				}
+
+				image = entry.name;
+			}
+		}
+
+		if (image.empty())
+		{
+			return nullptr;
+		}
+
+		file = path + (path.back() == '/' || path.back() == '\\' ? "" : "/") + image;
 	}
 
 	auto disc = std::make_shared<image_disc>();
-	const std::string file = path + (path.back() == '/' || path.back() == '\\' ? "" : "/") + image;
 
 	if (!disc->file.open(file))
 	{

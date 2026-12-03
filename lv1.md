@@ -660,7 +660,7 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   NO_ENTRY. ps2_emu's CDVD calls it from its interrupt handler (0x222cc) and waits for bit 0x4000 of its event
   flags (0x22254).
 - The disc: `/dev_ps2disc/` of vfs.yml names the root of a host optical drive (`D:/`), a folder of a disc's
-  files, or a folder holding one disc image (`.iso`) and no SYSTEM.CNF (see "Proof of concept", "Storage").
+  files, or a disc image (`.iso`), named itself or as the only one in a folder with no SYSTEM.CNF (see "Proof of concept", "Storage").
 
 ### The disk (`lv1_disk.cpp`, `lv1_ufs2.cpp`)
 

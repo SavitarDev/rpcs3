@@ -37,8 +37,8 @@ struct lv1_folder_disc
 };
 
 // A disc image: a file holding the disc's 2048-byte sectors one after the other from logical block address 0, the
-// user data of every sector of both layers (an ".iso"), in the folder /dev_ps2disc names. The image is used when
-// the folder holds no SYSTEM.CNF and exactly one ".iso" file.
+// user data of every sector of both layers (an ".iso"): the file /dev_ps2disc names, or the only ".iso" file in
+// the folder it names when that folder holds no SYSTEM.CNF.
 //
 // A PlayStation 2 DVD with two layers carries a volume on each (as PCSX2's isoFile reader also finds them): the
 // primary volume descriptor of layer 0 at sector 16 gives that volume's size in sectors (ECMA-119 8.4.8, byte 80),

@@ -20,7 +20,7 @@ struct lv1_folder_disc;
 // medium is in"): lv1 hands the packet to the BD drive, so the truthful answer about a real disc is the one a real
 // drive gives. When it is a folder holding a PlayStation 2 disc's files, the disc is that folder made into an ISO
 // 9660 volume (lv1_iso9660.h) and the drive answers the commands ps2_emu sends as a drive holding a PlayStation 2
-// DVD; a folder holding a disc image (one ".iso" file and no SYSTEM.CNF) holds the disc in that image, both
+// DVD; a disc image (an ".iso" file, or a folder holding one and no SYSTEM.CNF) holds the disc in that image, both
 // layers of a disc with two. Otherwise the tray is empty.
 struct lv1_bdvd
 {

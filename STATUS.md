@@ -52,8 +52,8 @@ The addresses cited are those of the 4.93 images. No other firmware version is h
 2. Put an EE+GS core next to the emulator as `ps2_chip.dll` (`PS2_CORE_INTEGRATION.md`). Without one the boot
    stops where ps2_emu enables the bridge.
 3. Point `/dev_ps2disc/` (Virtual File System settings, or `vfs.yml`) at a PS2 disc: the root of a host optical
-   drive holding the disc (`D:/`, Windows only), a folder holding the disc's files, or a folder holding a disc
-   image (one `.iso` file, both layers of a dual-layer DVD, and no SYSTEM.CNF).
+   drive holding the disc (`D:/`, Windows only), a folder holding the disc's files, or a disc image (an `.iso`
+   file, both layers of a dual-layer DVD), named itself or as the only one in a folder with no SYSTEM.CNF.
 4. Boot `dev_flash/ps2emu/ps2_emu.self`. The "PS2 Emulator" tab of the settings chooses how the core runs and
    whether ps2_emu's IOP core is interpreted or compiled.
 
