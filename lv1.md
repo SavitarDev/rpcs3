@@ -954,8 +954,10 @@ none of them should be read as a description of the console.
 - A **DualShock 3** (054c:0268) sits on root port 0 of controller 1. On the console the front ports are behind
   an internal hub. Its descriptors and input report are the public ones; feature report 0x01 is `01 04 00 0b 0c`
   and zeroes, 0xf2 carries a made-up Bluetooth address, GET_REPORT of output report 1 is answered with the
-  input report, the status bytes are those of a wired, charged pad, the motion sensors are at rest, and the
-  output report (LEDs, rumble) is ignored.
+  input report, the status bytes are those of a wired, charged pad, and the motion sensors are at rest. The output
+  report (hid-sony's `sixaxis_output_report`) drives the host pad's motors as cellPad does (small 0 or 1, large 0
+  to 255); a duration of 0xff runs a motor until the next report, the unit of the others is not public (logged),
+  and the LEDs (ps2_emu lights LED 1 for player 1) stay RPCS3's own on the host's pad.
 - The **Bluetooth module** (054c:0267, seven endpoints as ps2_emu's attach wants them, 0xff4f8) sits on root
   port 0 of controller 2 and is taken to be a high-speed device, because in the model ps2_emu only runs that
   controller's EHCI. Its HCI answers are a generic controller's, its address is made up, CSR BCCMD requests

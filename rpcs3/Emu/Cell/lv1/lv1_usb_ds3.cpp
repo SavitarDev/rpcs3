@@ -99,6 +99,39 @@ namespace
 			return type == 0x22 ? s_report_descriptor : std::vector<u8>{};
 		}
 
+		// Output report 1 (Linux's hid-sony, sixaxis_output_report), from the report id: a padding byte, the
+		// right (small) motor's duration and on/off byte, the left (large) motor's duration and force, 4 padding
+		// bytes, the LED bitmap (bits 1 to 4, LED 1 to 4) and the LEDs' blink settings. The motors go to the host's
+		// pad as RPCS3's own pad library gives them (cellPadSetActDirect: the small motor 0 or 1, the large one 0
+		// to 255). A duration of 0xff runs the motor until the next report, which is what Linux sends; the unit of
+		// the others is not public, and a report with one is logged. The LEDs show which player the pad is: the
+		// host's pad keeps RPCS3's own player LED, as RPCS3 has no way to set another pattern on it.
+		void output_report(const std::vector<u8>& data)
+		{
+			if (data.size() < 11 || data[0] != 0x01)
+			{
+				lv1_ds3.error("DualShock 3: an output report of %u bytes starting 0x%02x", data.size(), data.empty() ? 0 : data[0]);
+				return;
+			}
+
+			const u8 small = data[3] ? 1 : 0;
+			const u8 large = data[5];
+
+			if ((small && data[2] != 0xff) || (large && data[4] != 0xff))
+			{
+				lv1_ds3.error("DualShock 3: rumble with the durations 0x%02x and 0x%02x, whose unit is not known; run until the next report", data[2], data[4]);
+			}
+
+			lv1_ds3.notice("DualShock 3: rumble small %u large %u, LEDs 0x%02x", small, large, data[10]);
+
+			std::lock_guard lock(pad::g_pad_mutex);
+
+			if (const auto handler = pad::get_pad_thread(true))
+			{
+				handler->SetRumble(player, large, small);
+			}
+		}
+
 		// Input report 1, 49 bytes: buttons (2..4), sticks (6..9), the pressure of the digital buttons
 		// (14..25: up, right, down, left, L2, R2, L1, R1, triangle, circle, cross, square), the power and
 		// connection state (29..31) and the motion sensors (40..47, big-endian 10-bit values centred at 512)
@@ -297,6 +330,14 @@ namespace
 
 				lv1_ds3.trace("DualShock 3: SET_REPORT type %u id 0x%02x:%s", report_type, report_id, bytes);
 
+				// The data of ps2_emu's SET_REPORT leaves the report id out (0xf4 below)
+				if (report_type == 2 && report_id == 0x01)
+				{
+					std::vector<u8> report{0x01};
+					report.insert(report.end(), data.begin(), data.end());
+					output_report(report);
+				}
+
 				// Feature report 0xf4 42 0c 00 00 starts the input reports on the IN endpoint
 				if (report_type == 3 && report_id == 0xf4 && data.size() >= 2 && data[0] == 0x42 && (data[1] & 0x0c))
 				{
@@ -332,7 +373,7 @@ namespace
 
 			if (endpoint == 0x02)
 			{
-				// The output report (LEDs and rumble): taken and not acted on
+				output_report(data);
 				return result::ack;
 			}
 
