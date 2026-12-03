@@ -5529,6 +5529,14 @@ void spu_thread::set_events(u32 bits)
 	{
 		notify();
 	}
+
+	// A logical SPE of an lv1 guest stalled in its rdch of SPU_RdInMbox with interrupts enabled takes a masked event
+	// as an interrupt there (get_ch_value), sleeping on the mailbox's first word: it is woken, as the SPE takes the
+	// interrupt at once
+	if (lv1_translate && interrupts_enabled && ch_events.load().mask & bits)
+	{
+		utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0].notify_one();
+	}
 }
 
 void spu_thread::set_interrupt_status(bool enable)
@@ -5690,8 +5698,14 @@ s64 spu_thread::get_ch_value(u32 ch)
 					return -1;
 				}
 
-				// Woken by a write to the mailbox (spu_channel_4_t::push notifies its first word), at the latest
-				// after 50 us for the events, which do not wake a thread outside their own channel
+				// Woken by a write to the mailbox (spu_channel_4_t::push notifies its first word) or by a masked event
+				// (set_events notifies the same word). An event that comes while the thread polls below is taken at the
+				// loop's start; one that comes between the last test and the sleep is seen when the sleep times out.
+				// Before the events woke it, the "sif" program took the PS2 bridge's interrupts only at the end of a
+				// sleep: 50 us asked for, a few hundred on Windows, for each of the IOP's SIF exchanges, in which
+				// ps2_emu's IOP waits for that interrupt (SifToGMCallBack, 0x216d0 of 4.93). In GT4's opening movie its
+				// IOP then spent a third of its time waiting, and the movie's sound reached the SPU2 short by about a
+				// seventh, as stretches of silence.
 				const u32 old = utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0].load();
 
 				// The PPE's next request usually comes within microseconds: the thread polls for some 15 us before it
@@ -5700,12 +5714,12 @@ s64 spu_thread::get_ch_value(u32 ch)
 				// exchange: at that cost a game that asks an IOP RPC server again as soon as it answers (Persona 3 FES
 				// and sdrdrv) kept the IOP's higher-priority server thread busy for good, and the lower-priority threads
 				// the game waits for did not run (it never turned its display on). The SPE itself waits in its rdch.
-				for (u32 i = 0; i < 200 && !ch_in_mbox.get_count() && !is_stopped(); i++)
+				for (u32 i = 0; i < 200 && !ch_in_mbox.get_count() && !ch_events.load().count && !is_stopped(); i++)
 				{
 					utils::busy_wait(300);
 				}
 
-				if (!ch_in_mbox.get_count())
+				if (!ch_in_mbox.get_count() && !ch_events.load().count)
 				{
 					thread_ctrl::wait_on(utils::bless<atomic_t<u32>>(&ch_in_mbox.values)[0], old, 50);
 				}
