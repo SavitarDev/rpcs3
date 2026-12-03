@@ -986,18 +986,30 @@ ps2_emu's IOP.
   DMA channels (0..3) that carry the sound and 8..11 the four S/PDIF ones (4..7), an inference from the
   counts. `gpu_attribute(0x100, n, v)` stores v to RSX register 0x88280 + 4 * n for n in the mask 0xc00001c1
   (lv1 0x2108a8 -> 0x2191dc); ps2_emu's 0x302f00a (n = 7) and 0x303f00a (n = 8) have no public meaning.
-- **Video input**: see `lv1_video_in_field`, `lv1_video_in` and `rsx_register_load`. The signal is an NTSC
-  interlaced one whose fields are the GS's, in order and each with its parity, one every 1001/60000 s on a fixed
-  grid (a field that comes later than its slot begins on the next one): the line and the field parity in
-  0x200294, and when a field ends the GS's last field of the parity captured, a texel for each of the GS's video clocks (2880 for 720 samples at 13.5 MHz) and a
-  line for each line of the field. APPROXIMATION: the capture window's place in the GS's signal, video clock 488
-  (where BT.601 begins NTSC's active line) and line 17 of the field (PCSX2's NTSC window with overscan). ps2_emu points the capture at one of two destinations by the parity it reads (bit 31
+- **Video input**: see `lv1_video_in_field`, `lv1_video_in`, `video_in_timings` and `rsx_register_load`. The
+  signal has the timing of the GS's format (NTSC-480I, PAL-576I, NTSC-480P, NTSC-1080I, NTSC-240P, PAL-288P, the
+  formats ps2_emu takes in, 0x783bc) and its fields are the GS's, in order and each with its parity, one every
+  field's time on a fixed grid (a field that comes later than its slot begins on the next one; the grid begins
+  again when the format changes): the lines and scan of a field in 0x200290, by which ps2_emu tells the format
+  (262/0xc, 313/0xc, 525, 563, 262/0x8, 313/0x8), the line and the field parity in 0x200294, and when a field ends
+  the GS's last field of the parity captured. The capture window is ps2_emu's own (0x7642c, from its timing table
+  0x767f8): 0x200280 the first video clock and line (476 and 18 for 480i, 244 and 36 for 480p, 235 and 20 for
+  1080i, after the sync and the back porch), 0x200284 the video clocks and lines of the window; texel x of a line
+  is video clock first + x * clocks / texels, the texels of a line being ps2_emu's (2880 for 480i, 720 for 480p,
+  1920 for 1080i), the lines line_pitch apart (for 1080i two lines, the fields woven into one 1920x1080 buffer).
+  APPROXIMATION: GS DISPLAY DX and DY count from the leading edges of the syncs. APPROXIMATION: while the core
+  puts out no fields (ps2_emu holds it for about a second while it sets a new display mode up) the signal runs on
+  the host's clock with the last format; reporting NTSC-480I there sent ps2_emu from 1080i back to 480i and on
+  again without end. 720p and VESA signals, which ps2_emu does not take in, are given NTSC-480I's timing; for
+  288p ps2_emu's table has no texels and 240p's are taken. PAL, 240p and 288p have not been tested. ps2_emu points the capture at one of two destinations by the parity it reads (bit 31
   of 0x200294, 0x7886c; 0x78c3c, 0x7890c); the model writes into the destination ps2_emu stored last the lines of
   the parity it had read then, which keeps the weave right when ps2_emu, slower here than on the console, leaves
   a field out. ps2_emu's display loop waits for its flips (label 64, 0x78f94..0x7907c), which the RSX makes at
   the display's vertical blank, and reads the parity a few milliseconds later; it locks the display to the
   signal (HDMIExtSyncProcess, ExtSyncCheck 0x77cf0) only for 240p signals (0x78aa4..0x78df8), so for 480i the two
   clocks are separate crystals of the same frequency, and their phase is whatever it was when the mode started.
+  APPROXIMATION: the display's vertical blank stays at NTSC's rate whatever ps2_emu sets (lv1_load_guest_os), so a
+  PAL signal drifts against it.
   APPROXIMATION: the phase, which the model sets with the signal's fields beginning half a field after a vertical
   blank (here ps2_emu's reads wander by milliseconds with the host's scheduling, and a read that crosses a
   field's end captures a field twice or not at all; this phase keeps them furthest from it), and the moment a

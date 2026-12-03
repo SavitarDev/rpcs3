@@ -47,12 +47,12 @@ typedef struct ps2_chip_host
     void (*iop_interrupt)(void* opaque, uint32_t i_stat_bits);
     void (*log)(void* opaque, int level, const char* message);
     void (*field)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t lines, uint32_t pitch, uint32_t x0,
-        uint32_t y0, uint32_t background, uint32_t field);
+        uint32_t y0, uint32_t background, uint32_t field, uint32_t standard, uint32_t interlaced);
     uint32_t ee_core;        /* 0 interpreter, 1 recompiler */
     uint32_t vu_core;
 } ps2_chip_host;
 
-uint32_t  ps2_chip_interface_version(void);            /* PS2_CHIP_INTERFACE_VERSION */
+uint32_t  ps2_chip_interface_version(void);            /* PS2_CHIP_INTERFACE_VERSION, 5 */
 ps2_chip* ps2_chip_create(const ps2_chip_host* host);
 void      ps2_chip_destroy(ps2_chip* chip);
 void      ps2_chip_reset(ps2_chip* chip);
@@ -94,7 +94,10 @@ uint32_t  ps2_chip_iop_register_read(ps2_chip* chip, uint32_t iop_addr);
    (PMODE), each placed by its DISPLAY register (DX, DW and MAGH in video clocks, DY, DH and MAGV in lines,
    halved on an interlaced signal; a buffer in field mode holds the field's lines only). `x0` and `y0` place the
    values in the signal as DX and DY count; the rest of the field is `background` (BGCOLOR, 0x00BBGGRR).
-   `field` is PCSX2's GSvsync field (0 the even lines, 1 the odd ones). Each circuit reads its buffer from
+   `field` is PCSX2's GSvsync field (0 the even lines, 1 the odd ones), alternating on every interlaced signal:
+   PCSX2 holds CSR.FIELD at 0 when SMODE1's CMOD is 0 (1080i), and the reference core alternates the signal's
+   field there itself. `standard` is the GS's format (`PS2_CHIP_VIDEO_*`, from PCSX2's GetVideoMode) and
+   `interlaced` SMODE2's INT; the lv1 model takes the signal's timing from the two. Each circuit reads its buffer from
    DISPFB's DBX and DBY: games blend two circuits a line apart as a flicker filter (PCSX2's anti-blur, which
    undoes that, is off in the reference core). Nothing is scaled on either side.
    **[MODEL]**, see "Video" below.
@@ -203,14 +206,14 @@ what a core of yours has to do too:
 **[MODEL]** On the console the GS's analogue output goes into the RSX's video input; ps2_emu captures fields
 into RSX memory, deinterlaces them with its own shaders and scales the result. The model has no video input
 block: `lv1_video_in_field` keeps the core's last field of each parity and writes it where ps2_emu told the
-block to capture, as 2880x240 fields: 2880 video clocks of a line (720 samples at 13.5 MHz, four video clocks a
-sample) and 240 lines of the field, without scaling. Where that window lies in the GS's signal (video clock 488,
-line 17) is an approximation (`video_in_h0`, `video_in_v0` in `lv1.cpp`). The signal's fields are the core's, in
-the order `field` hands them over, one every NTSC field's time on a fixed grid; its line counter and parity,
-which ps2_emu polls, follow them. ps2_emu's display loop follows the display's vertical blank (the frame limit is
+block to capture, in the window ps2_emu gives it for the signal's format (for 480i 2880 video clocks from clock
+476 and 240 lines from line 18, a texel a clock; for 480p 1440 clocks as 720 texels; for 1080i 1920), without
+scaling. That DX and DY count from the syncs' leading edges is an approximation. The signal's fields are the
+core's, in the order `field` hands them over, one every field's time of the format on a fixed grid; its format,
+line counter and parity, which ps2_emu polls, follow them. ps2_emu's display loop follows the display's vertical blank (the frame limit is
 set to "PS3 Native" at 59.94 Hz), a clock of the same rate, and the signal is put half a field away from it, an
-approximation (see lv1.md, "Video input"). PAL and progressive modes are not followed. A core cannot fix any of this from its side; give the
-signal and the right `field`.
+approximation (see lv1.md, "Video input"); with PAL the display stays at NTSC's rate. A core cannot fix any of
+this from its side; give the signal, the right `field` and the format.
 
 ## What is established and what is not
 

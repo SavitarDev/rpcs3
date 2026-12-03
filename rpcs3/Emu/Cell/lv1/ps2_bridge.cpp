@@ -138,9 +138,9 @@ namespace
 	}
 
 	// The GS's video signal goes to the RSX's video input, as on the console
-	void core_field(void*, const u32* pixels, u32 width, u32 lines, u32 pitch, u32 x0, u32 y0, u32 background, u32 field)
+	void core_field(void*, const u32* pixels, u32 width, u32 lines, u32 pitch, u32 x0, u32 y0, u32 background, u32 field, u32 standard, u32 interlaced)
 	{
-		lv1_video_in_field(pixels, width, lines, pitch, x0, y0, background, field);
+		lv1_video_in_field(pixels, width, lines, pitch, x0, y0, background, field, standard, interlaced);
 	}
 
 	// Load the core next to the emulator and create the EE+GS on the memory the bridge reaches

@@ -116,4 +116,4 @@ u8* lv1_ps2_bridge_dma(u32 bus_addr, u32 size);
 bool lv1_ps2_bridge_dma_store_register(u32 bus_addr, u32 value);
 
 // A field of the GS's video signal coming into the RSX's video input (ps2_chip_interface.h's field)
-void lv1_video_in_field(const u32* pixels, u32 width, u32 lines, u32 pitch, u32 x0, u32 y0, u32 background, u32 field);
+void lv1_video_in_field(const u32* pixels, u32 width, u32 lines, u32 pitch, u32 x0, u32 y0, u32 background, u32 field, u32 standard, u32 interlaced);

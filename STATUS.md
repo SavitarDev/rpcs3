@@ -88,10 +88,11 @@ Nothing else has been tested.
 
 ## What does not
 
-- **Video.** Only NTSC interlaced is followed. The screen takes the aspect ps2_emu signals on its AV output: 4:3
-  for 480i when booted directly, since the 16:9 variants come from the XMB's parameter. A game set to 16:9 in an
-  SD mode is therefore shown squeezed, as on a console whose TV type is 4:3. The block's own timing of fields is
-  not modelled (see "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
+- **Video.** NTSC-480I (Persona 3 FES, Gran Turismo 4), NTSC-480P and NTSC-1080I (Gran Turismo 4's Screen
+  Settings) are followed and tested; PAL-576I, NTSC-240P and PAL-288P are followed but untested, and the display
+  stays at NTSC's rate for PAL. The screen takes the aspect ps2_emu signals on its AV output: 16:9 for 1080i,
+  and 4:3 for 480i and 480p when booted directly, since the 16:9 variants come from the XMB's parameter. A game
+  set to 16:9 in an SD mode is therefore shown squeezed, as on a console whose TV type is 4:3. The block's own timing of fields is not modelled (see "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
   at the "NEVER" title); whether that is the movie's own effect or the model's has not been determined.
 - **The settings the XMB passes.** Booted directly there is no inter-lpar parameter (the first 0x4f0 bytes of
   the XMB's `ps2bootparam.dat`), so ps2_emu uses its defaults: the enter button is circle, the language is its
@@ -126,7 +127,7 @@ The complete lists are at the end of `lv1.md`. The ones that matter most for goi
    in the signal is an approximation. ps2_emu's loop follows the display's vertical blank, a separate clock of
    the same frequency, and the phase between the two is an approximation chosen to keep the jitter of the host
    away from a field's end (P3: 4 of 6040 fields captured twice or not at all, at a host stall). The block's own timing (when a field is captured against the line counter ps2_emu reads) is not
-   modelled, and PAL and progressive signals are not followed.
+   modelled, and the display's vertical blank keeps NTSC's rate with a PAL signal.
 3. **The IOP side's speed.** Each register access of ps2_emu's IOP is a round trip to an SPU program through
    RPCS3's threads, some 30 for each SIF exchange. A game that asks an IOP RPC server again as soon as it
    answers needs the exchange done before the EE's next command, or the IOP's other threads starve and the game
