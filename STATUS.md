@@ -88,8 +88,10 @@ Nothing else has been tested.
 
 ## What does not
 
-- **Video.** Only NTSC interlaced is followed; the block's own timing of fields is not modelled (see
-  "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
+- **Video.** Only NTSC interlaced is followed. The screen takes the aspect ps2_emu signals on its AV output: 4:3
+  for 480i when booted directly, since the 16:9 variants come from the XMB's parameter. A game set to 16:9 in an
+  SD mode is therefore shown squeezed, as on a console whose TV type is 4:3. The block's own timing of fields is
+  not modelled (see "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
   at the "NEVER" title); whether that is the movie's own effect or the model's has not been determined.
 - **The settings the XMB passes.** Booted directly there is no inter-lpar parameter (the first 0x4f0 bytes of
   the XMB's `ps2bootparam.dat`), so ps2_emu uses its defaults: the enter button is circle, the language is its

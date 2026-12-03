@@ -18,6 +18,7 @@
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/lv2/sys_time.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Emu/Cell/Modules/cellVideoOut.h"
 #include "Emu/Audio/AudioBackend.h"
 #include "Emu/emu_callbacks.h"
 #include "Crypto/key_vault.h"
@@ -1224,6 +1225,56 @@ namespace
 		return 0;
 	}
 
+	// What the AV output sends the display, from the partition's AVB_PARAM packet (cid 0x04000001; Linux's
+	// ps3av_pkt_avb_param): after the header four counts, of video mode packets (ps3av_pkt_video_mode, cid
+	// 0x01000002: the head at +8, the width at +22, the height at +26), audio mode packets, AV video packets
+	// (ps3av_pkt_av_video_cs, cid 0x00010001: the aspect at +19, 0 = 16:9, 1 = 4:3) and AV audio packets, each
+	// packet {u16 version, u16 size of what follows the first 4 bytes, u32 cid, ...}. The display shows the head's
+	// picture of that width and height over the whole screen, at the aspect the output signals (the WSS or
+	// HDMI AVI InfoFrame aspect), so RPCS3's presentation is given that size and aspect.
+	void avb_param_to_display(std::span<const u8> packet)
+	{
+		if (packet.size() < 16)
+		{
+			return;
+		}
+
+		const u32 counts = read_from_ptr<be_t<u16>>(packet, 8) + read_from_ptr<be_t<u16>>(packet, 10) + read_from_ptr<be_t<u16>>(packet, 12) + read_from_ptr<be_t<u16>>(packet, 14);
+		auto& conf = g_fxo->get<rsx::avconf>();
+
+		usz pos = 16;
+		for (u32 i = 0; i < counts && pos + 8 <= packet.size(); i++)
+		{
+			const usz size = 4 + read_from_ptr<be_t<u16>>(packet, pos + 2);
+			const u32 cid = read_from_ptr<be_t<u32>>(packet, pos + 4);
+
+			if (pos + size > packet.size())
+			{
+				break;
+			}
+
+			if (cid == 0x01000002 && size >= 28)
+			{
+				const u16 width = read_from_ptr<be_t<u16>>(packet, pos + 22);
+				const u16 height = read_from_ptr<be_t<u16>>(packet, pos + 26);
+
+				if (width && height)
+				{
+					conf.resolution_x = width;
+					conf.resolution_y = height;
+				}
+			}
+			else if (cid == 0x00010001 && size >= 20)
+			{
+				conf.aspect = packet[pos + 19] == 1 ? CELL_VIDEO_OUT_ASPECT_4_3 : CELL_VIDEO_OUT_ASPECT_16_9;
+			}
+
+			pos += size;
+		}
+
+		lv1.notice("AV settings: the display shows %ux%u at %s", conf.resolution_x, conf.resolution_y, conf.aspect == CELL_VIDEO_OUT_ASPECT_4_3 ? "4:3" : "16:9");
+	}
+
 	// An answer of lparmgr's AV settings manager on port 0 (0x80008c4c, 0x80007cf4): Linux's ps3av_reply_hdr, the
 	// version 0x205, the size of what follows it, the command id with bit 31 set, the status, then the data
 	void avset_send(lv1_state& lv1s, u32 cid, u32 status, std::span<const u8> data = {})
@@ -1298,6 +1349,11 @@ namespace
 			// as done without data.
 			lv1.warning("AV settings: command 0x%x (%s) is answered as done without being run", cid, fmt::buf_to_hexstring(packet.data(), packet.size()));
 			cmd = {0, true};
+
+			if (cid == 0x04000001)
+			{
+				avb_param_to_display(packet);
+			}
 			break;
 		}
 		}

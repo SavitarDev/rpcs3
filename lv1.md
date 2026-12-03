@@ -742,7 +742,17 @@ the byte at 0xc000cecc is set, which 0x800073b8 does for PS3_LPAR and the PS2 pa
   succeed; status 0.
 
 What these commands write to the audio block and the display registers is not modelled (see "Proof of
-concept", "RSX registers, audio and video").
+concept", "RSX registers, audio and video"), except for what the display shows. That comes from AVB_PARAM
+(0x04000001, Linux's `ps3av_pkt_avb_param`), which ps2_emu sends once for each port on every display mode
+change (0x48168). Its video mode packet (0x01000002) gives the head's width and height, and its AV video packet
+(0x00010001) gives the aspect the output signals (byte 19: 0 = 16:9, 1 = 4:3). The model passes both on to
+RPCS3's presentation (`rsx::avconf`), so the head's whole picture fills a screen of that aspect, as a TV shows
+the signal. ps2_emu sends 16:9 for the HD modes. For the SD modes it sends its "sq" setting (0x653748, printed
+as "Setting Res:%x sq:%d"), which it picks at 0x72a78 from the resolution bits of the boot parameters (+136 of
+its copy at 0x500d68). Each SD mode has a 4:3 bit and a 16:9 bit, for example bit 0 for 480i at 4:3 and bit 2
+for 480i at 16:9. Booted directly, without the XMB's parameter, the bits are 1, so the SD modes are 4:3.
+APPROXIMATION: RPCS3 shows all 720 samples of an SD line across the 4:3 or 16:9 screen; on a TV that width is
+about 704 samples (BT.601), so the picture is about 2% narrower than on a TV.
 
 The AV settings depend on state lparmgr keeps from the system's boot and the partitions it ran before
 (the mute state object 0x800067c4, the AV version byte +0x210 from System Controller command 0x30 that sets
