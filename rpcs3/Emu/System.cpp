@@ -532,6 +532,7 @@ void Emulator::Init()
 	// Mount all devices
 	const std::string elf_dir = fs::get_parent_dir(m_path);
 	const std::string dev_bdvd = g_cfg_vfs.get(g_cfg_vfs.dev_bdvd, emu_dir); // Only used for make_path
+	const std::string dev_ps2disc = g_cfg_vfs.get(g_cfg_vfs.dev_ps2disc, emu_dir); // Only used for make_path
 	const std::string dev_hdd0 = g_cfg_vfs.get(g_cfg_vfs.dev_hdd0, emu_dir);
 	const std::string dev_hdd1 = g_cfg_vfs.get(g_cfg_vfs.dev_hdd1, emu_dir);
 	const std::string dev_flash = g_cfg_vfs.get_dev_flash();
@@ -635,6 +636,14 @@ void Emulator::Init()
 	if (g_cfg.vfs.init_dirs)
 	{
 		make_path_verbose(dev_bdvd, true);
+
+		// Only the emulator's own folder is made: elsewhere /dev_ps2disc may name a host optical drive with no disc in
+		// it, or a disc image (lv1_bdvd.cpp), and neither is an error
+		if (!fs::exists(dev_ps2disc) && fs::get_parent_dir(dev_ps2disc) == fs::get_parent_dir(emu_dir + "dev_ps2disc/"))
+		{
+			make_path_verbose(dev_ps2disc, false);
+		}
+
 		make_path_verbose(dev_flash, true);
 		make_path_verbose(dev_flash2, true);
 		make_path_verbose(dev_flash3, true);
