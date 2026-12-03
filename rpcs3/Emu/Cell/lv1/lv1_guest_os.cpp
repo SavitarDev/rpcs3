@@ -336,6 +336,17 @@ bool lv1_load_guest_os(const ppu_exec_object& elf, const std::string& path)
 		ppu->supervisor = std::make_unique<ppu_supervisor_state>();
 		ppu->supervisor->hw_thread = hw_thread;
 		ppu->supervisor->msr = guest_reset_msr;
+		// The Decrementer the thread enters the partition with: 0. lv1 keeps the Decrementer of each thread of a
+		// logical PU as an absolute timebase deadline in the thread's context (+1632 of the area r13 points
+		// 0x6f80 into, which 0x2000 switches to the thread's): it saves the timebase plus DEC there when the
+		// thread leaves the partition (0x2c6110..0x2c613c) and, when it enters it with no Decrementer interrupt
+		// held back (+1830 clear), writes DEC from the deadline less the timebase, 0 for a deadline passed and
+		// 0x7fffffff for one further away (0x2c5f04..0x2c5f48). construct_logical_pu (0x2e0df8 -> 0x2e1048 ->
+		// 0x2c55c4) builds each thread's context with 0x2c3cf0, which clears the deadline (0x2c3f44) and +1830
+		// (0x2c3fc8). Only the contexts lv1 builds for itself at boot get the deadline 0x7fffffff (0x2c429c,
+		// from 0x2c75b4). So the guest's threads enter with a deadline passed, and DEC goes negative, raising a
+		// Decrementer exception, at the timebase's next tick.
+		ppu->supervisor->dec_value = 0;
 		ppu->supervisor->dec_timebase = lv1_timebase();
 		ppu->supervisor->print_addr = s_guest_print_addr;
 

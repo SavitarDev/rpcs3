@@ -152,6 +152,13 @@ SLL loads `ps2_emu.self` into it, as far as lv1 is concerned:
   guest starts with the counter at 2.
 - Both PPE hardware threads start at the system reset vector with the reset MSR (SF only), and run in the
   PPU interpreter.
+- Both threads enter with DEC 0. lv1 keeps a thread's Decrementer as an absolute timebase deadline in the
+  thread's context (+1632 of the area r13 points 0x6f80 into): leaving the partition it saves the timebase
+  plus DEC (0x2c6110..0x2c613c), entering it writes DEC from the deadline less the timebase, 0 for a deadline
+  passed and 0x7fffffff for one further away (0x2c5f04..0x2c5f48). `construct_logical_pu` builds the contexts
+  (0x2e0df8 -> 0x2e1048 -> 0x2c55c4 -> 0x2c3cf0) with the deadline and the held-back interrupt byte +1830
+  cleared (0x2c3f44, 0x2c3fc8); only the contexts of lv1's own boot get the deadline 0x7fffffff (0x2c429c).
+  So DEC goes negative at the timebase's next tick and a Decrementer exception exists from the start.
 
 ## Virtual interrupts: 9, 18, 24, 26, 27, 28, 73
 
@@ -780,9 +787,8 @@ and descriptors (the Linux PS3 glue):
 
 - **DMA addresses of the other south bridge devices** (only the USB controllers' I/O space is followed).
 - **The GPIO interrupt** (`bus1.dev3.intr`), which depends on the hardware configuration.
-- **The threads' state when lv1 starts them** (`activate_logical_pu`, PMI 0x10007): the MSR, the registers
-  and the Decrementer, which the model still starts at 0x7fffffff, the value the guest itself writes to mean
-  no deadline (ps2_emu.elf 0x39d0).
+- **The threads' state when lv1 starts them** (`activate_logical_pu`, PMI 0x10007): the MSR and the
+  registers. The Decrementer is followed (see "The partition").
 - What PMI 0x10034 (0x3018fc -> 0x30aae8, an index up to 7 per partition) and 0x1002e give the partition.
 - The end of interrupt of an I/O interrupt outlet, which re-arms its interrupt source.
 - **The SPEs' other registers**: the privilege 2 registers but SPU_LSLR, SPU_Cfg and the SLB loads, the
@@ -886,7 +892,6 @@ Not values lv1 was seen to produce: what the model has where lv1's own path has 
 
 - **IOIFC `trxba` is zero.** A hardware register of the south bridge that nothing in lv1 writes; lv1 prints
   a warning when it is not zero (0x22dc7c). It would move every USB DMA address.
-- **The Decrementer starts at 0x7fffffff** when lv1 starts the thread (`activate_logical_pu` not followed).
 - **Registers lv1 leaves undefined after a hypercall** (see "Status codes and registers"): the model gives
   0 for the unset results of runtime-registered calls (lv1 leaves stack residue) and does not reproduce
   r0, CTR, XER and the volatile CR fields. ps2_emu provably never reads them.

@@ -179,9 +179,8 @@ struct ppu_supervisor_state
 	u32 hw_thread = 0;
 
 	// The Decrementer counts down at the timebase frequency (Book III 6.3), so it is kept as the value
-	// written by the last mtspr DEC and the timebase at that moment. The value lv1 leaves in DEC when
-	// it starts a guest has not been determined: 0x7fffffff is what the guest itself writes to mean
-	// "no deadline" (ps2_emu.elf 0x39d0), so the model starts from there.
+	// written by the last mtspr DEC and the timebase at that moment. lv1_load_guest_os sets the value the
+	// thread enters the partition with, the one lv1 computes from its deadline for the thread.
 	u32 dec_value = 0x7fffffff;
 	u64 dec_timebase = 0;
 
