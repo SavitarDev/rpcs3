@@ -1196,7 +1196,9 @@ namespace
 		else if (bus_id == 4)
 		{
 			// The storage devices by slot (0x236594 -> 0x2365e0): slots 0 to 6, of which the model's console
-			// fills 0 to 3 (see the repository); -1 names the storage system itself, which is not followed
+			// fills 0 to 3 (see the repository); -1 names the storage system itself, the object lv1's boot builds
+			// at 0x2512a4 and keeps at 0x368388 (constructor 0x2527d0 -> 0x259280, class table 0x335628), whose
+			// methods have not been followed. ps2_emu does not name it.
 			if (dev_id == umax)
 			{
 				fmt::throw_exception("%s(4, -1): the storage system object is not modelled", call);
@@ -1384,6 +1386,7 @@ namespace
 		switch (cid)
 		{
 		case 0x00000001: cmd = {12, true}; break; // vtable 0x8003db68: 0x80013f64, 0x80005ef8
+		case 0x00000004: cmd = {12, true}; break; // vtable 0x8003dd60: 0x8001621c, 0x80005ef8
 		case 0x01000001: cmd = {8, true}; break; // vtable 0x8003d028: 0x80008dbc, 0x80005ef8
 		case 0x01000004: cmd = {20, true}; break; // vtable 0x8003d0b8: 0x80008dd8, 0x80005ef8
 		case 0x01000009: cmd = {8, true}; break; // vtable 0x8003d190: 0x80008df0, 0x8000ce80
@@ -1396,10 +1399,13 @@ namespace
 		case 0x02000007: cmd = {28, true}; break; // vtable 0x8003d460: 0x80008e30, 0x80005ef8
 		default:
 		{
-			// PROOF OF CONCEPT: the other commands ps2_emu sends (0x4, 0x10002, 0x20002, 0x20003, 0x4000001) hand a
-			// request to the AV hardware (0x800163d0, 0x800171c8, 0x8001352c) and answer when it replies: their
-			// status (and 0x4's monitor information) is the hardware's, which is not modelled. They are answered
-			// as done without data.
+			// PROOF OF CONCEPT: the other commands ps2_emu sends (Linux's PS3AV ids: 0x10002 AV_VIDEO_MUTE, 0x20002
+			// AV_AUDIO_MUTE, 0x20003 AV_ACP_CTRL, 0x4000001 AVB_PARAM) run in two phases: the first sends a request
+			// to the AV hardware (0x800171c8 builds a 48-byte packet of type 12 for 0x10002, 0x8001352c for 0x20003)
+			// and the command stays pending; the second answers from the hardware's reply. 0x10002 answers status 0
+			// when byte 16 of the reply is 0x8c and 2 otherwise (0x80017344), 0x20003 0 when the halfword at +18 is
+			// 0 and 4 otherwise (0x8001367c). The AV hardware's protocol is not modelled: these are answered as done
+			// without data.
 			lv1.warning("AV settings: command 0x%x (%s) is answered as done without being run", cid, fmt::buf_to_hexstring(packet.data(), packet.size()));
 			cmd = {0, true};
 
@@ -1438,6 +1444,38 @@ namespace
 			}
 
 			avset_send(lv1s, cid, 0);
+			return;
+		}
+		case 0x00000004:
+		{
+			// AV_GET_MONITOR_INFO (0x80016b24), the port the halfword at +8: a port above 1 but 0x10 is status 4.
+			// For HDMI ports 0 and 1 lparmgr asks the AV hardware for the port's monitor (0x800163d0, a 48-byte
+			// packet of type 13) and answers from its reply: status 2 without data unless byte 16 of the reply is
+			// 0x8d (0x80015340), else the 204 bytes of Linux's ps3av_info_monitor that 0x8001652c builds. It clears
+			// them (0x8001548c), puts the port in byte 0, and when the reply's monitor byte (+18; bit 7 a DVI
+			// monitor, the others a monitor present) has its low 7 bits clear it sets monitor type 0 (byte 11) and
+			// stops there (0x800165b0): no monitor, no resolutions. The model has no HDMI monitor: the emulator's
+			// display is its own window. APPROXIMATION: that the AV hardware answers a read of an empty HDMI port
+			// with 0x8d (a completed read) and a monitor byte of 0 has not been determined; lparmgr's branch for
+			// that byte is the answer it has for no monitor. ps2_emu asks for port 0 while it sets its audio up
+			// (0x48b4c) and reads the 60 Hz and 50 Hz resolution bits (+28, +36).
+			// For port 0x10 (AV MULTI) lparmgr builds the answer itself (0x80016224), not followed.
+			const u16 port = read_from_ptr<be_t<u16>>(packet, 8);
+
+			if (port == 0x10)
+			{
+				fmt::throw_exception("AV settings: GET_MONITOR_INFO of port 0x10 (0x80016224) is not implemented");
+			}
+
+			if (port > 1)
+			{
+				avset_send(lv1s, cid, 4);
+				return;
+			}
+
+			u8 info[204]{};
+			info[0] = static_cast<u8>(port);
+			avset_send(lv1s, cid, 0, info);
 			return;
 		}
 		case 0x01000001:

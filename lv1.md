@@ -804,8 +804,8 @@ and descriptors (the Linux PS3 glue):
   device is made with, 0x287f90), `sys.ac.misc` and the capability `ios.ata.region0.access`. A request the
   region's access list refuses stops, because the answer depends on them.
 - **lparmgr's AV settings manager** (vUART port 0): the commands that wait for the AV hardware's answer
-  (0x4, 0x10002, 0x20002, 0x20003, 0x4000001 among those ps2_emu sends) are answered as done (see "Proof of
-  concept").
+  (0x10002, 0x20002, 0x20003, 0x4000001 among those ps2_emu sends) are answered as done (see "Proof of
+  concept"), and GET_MONITOR_INFO of port 0x10 (0x80016224) stops.
 - The EHCI and OHCI interrupts, the virtual UART and the SPE outlets are re-armed on end of interrupt
   (listeners, 0x2dfd88); other I/O interrupt outlets stop there.
 - The rest of the system manager services, and writes to port 10.
@@ -911,8 +911,15 @@ none of them should be read as a description of the console.
   the disc with the drive). Answered with return value 0 and no output: the console's security
   components are outside what this model covers. ps2_emu ignores the result at both call sites (0x24b78, 0x25438).
 - **AV settings** (vUART port 0): the commands that hand a request to the AV hardware and answer from its
-  reply (0x4 through 0x800163d0, 0x10002 through 0x800171c8, 0x20003 through 0x8001352c, and 0x20002 and
-  0x4000001) are answered with status 0 and no data; 0x4's answer would carry the monitor's information.
+  reply (0x10002 through 0x800171c8, 0x20003 through 0x8001352c, and 0x20002 and 0x4000001) are answered with
+  status 0 and no data.
+- **GET_MONITOR_INFO** (0x4, 0x80016b24) of HDMI port 0 or 1 is answered as lparmgr answers for a port with no
+  monitor: status 0 and the 204 bytes of `ps3av_info_monitor` cleared but the port (0x8001548c), monitor type 0,
+  which 0x8001652c gives when the monitor byte of the AV hardware's reply (+18) has its low 7 bits clear. The
+  model has no HDMI monitor. APPROXIMATION: that the AV hardware answers a read of an empty port as completed
+  (0x8d at +16, else lparmgr answers status 2 without data, 0x80015340) with that byte 0 has not been
+  determined. ps2_emu asks for port 0 while it sets its audio up (0x48b4c) and reads the 60 Hz and 50 Hz
+  resolution bits (+28, +36); before, the model answered without data and ps2_emu read whatever its buffer held.
 - **Gigabit Ethernet** `net_control` code 7 (wireless coexistence, 0x244be4): BUSY, as with the wireless module
   not running.
 
