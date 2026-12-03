@@ -28,7 +28,7 @@ as the operating system of its own lv1 partition.
 | IOP (R3000A, its RAM, the BIOS's IOP modules, CDVD, pads, memory cards, USB, network) | software in ps2_emu, on the PPE | ps2_emu, unchanged |
 | SPU2 | ps2_emu code on an SPE | ps2_emu on an RPCS3 SPU |
 | CDVD drive | the PS3's BD drive, through lv1 storage | `lv1_bdvd.cpp`: a host drive, a folder or an image |
-| Video out | the GS's signal into the RSX's video input | `lv1_video_in_frame` (a proof of concept) |
+| Video out | the GS's signal into the RSX's video input | `lv1_video_in_field` (a proof of concept) |
 | Audio out | the RSX's audio block | `lv1.cpp` (a proof of concept) |
 
 So a core needs **no IOP, no CDVD, no SPU2, no pads**. It needs the EE, the GS, the main memory, and the EE's
@@ -46,7 +46,8 @@ typedef struct ps2_chip_host
     const uint8_t* rom;      /* the 4 MB boot ROM: the BIOS, as ps2_emu placed it */
     void (*iop_interrupt)(void* opaque, uint32_t i_stat_bits);
     void (*log)(void* opaque, int level, const char* message);
-    void (*frame)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t height, uint32_t pitch, uint32_t field);
+    void (*field)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t lines, uint32_t pitch, uint32_t x0,
+        uint32_t y0, uint32_t background, uint32_t field);
     uint32_t ee_core;        /* 0 interpreter, 1 recompiler */
     uint32_t vu_core;
 } ps2_chip_host;
@@ -88,10 +89,15 @@ uint32_t  ps2_chip_iop_register_read(ps2_chip* chip, uint32_t iop_addr);
    bit), `0x008` DMA (a SIF0 or SIF1 transfer of the IOP's side finished; set the channel's flag in DICR2
    first, ps2_emu reads and acknowledges it) **[RE: the notification words ps2_emu programs, 0x1d6d8..0x1d7cc]**.
    The call stores a word into an SPE's signal notification register and may block for a moment.
-7. **Pictures.** Call `frame` once per vertical blank with what the PCRTC displays: 32-bit pixels, R, G, B, A in
-   memory order, `pitch` in bytes, and `field` = the field of an interlaced signal that begins (0 the even
-   lines, 1 the odd ones). Give a full frame; the host takes the field's lines. Call it with a black picture
-   while the PCRTC shows nothing. **[MODEL]**, see "Video" below.
+7. **The video signal.** Call `field` once per vertical blank with the field of the signal the PCRTC put out:
+   one 32-bit value (R, G, B, A in memory order) for each video clock of each line, both read circuits merged
+   (PMODE), each placed by its DISPLAY register (DX, DW and MAGH in video clocks, DY, DH and MAGV in lines,
+   halved on an interlaced signal; a buffer in field mode holds the field's lines only). `x0` and `y0` place the
+   values in the signal as DX and DY count; the rest of the field is `background` (BGCOLOR, 0x00BBGGRR).
+   `field` is PCSX2's GSvsync field (0 the even lines, 1 the odd ones). Each circuit reads its buffer from
+   DISPFB's DBX and DBY: games blend two circuits a line apart as a flicker filter (PCSX2's anti-blur, which
+   undoes that, is off in the reference core). Nothing is scaled on either side.
+   **[MODEL]**, see "Video" below.
 8. **Speed.** **[MODEL]** Nothing synchronises the core with ps2_emu's IOP: there is no common clock. The
    reference core throttles the EE to 59.94 vertical blanks a second and otherwise runs flat out. See
    "Timing" for what that costs.
@@ -196,11 +202,15 @@ what a core of yours has to do too:
 
 **[MODEL]** On the console the GS's analogue output goes into the RSX's video input; ps2_emu captures fields
 into RSX memory, deinterlaces them with its own shaders and scales the result. The model has no video input
-block: `lv1_video_in_frame` takes the core's pictures and writes them where ps2_emu told the block to capture,
-as 2880x240 fields. The status registers ps2_emu polls to follow the signal are constants of an NTSC interlaced
-signal. Consequences today: one field's lines are shown doubled (half the vertical resolution), the capture is
-not in step with ps2_emu's own timing, and PAL and progressive modes are not followed. A core cannot fix any of
-this from its side; give correct pictures and the right `field`.
+block: `lv1_video_in_field` keeps the core's last field of each parity and writes it where ps2_emu told the
+block to capture, as 2880x240 fields: 2880 video clocks of a line (720 samples at 13.5 MHz, four video clocks a
+sample) and 240 lines of the field, without scaling. Where that window lies in the GS's signal (video clock 488,
+line 17) is an approximation (`video_in_h0`, `video_in_v0` in `lv1.cpp`). The signal's fields are the core's, in
+the order `field` hands them over, one every NTSC field's time on a fixed grid; its line counter and parity,
+which ps2_emu polls, follow them. ps2_emu's display loop follows the display's vertical blank (the frame limit is
+set to "PS3 Native" at 59.94 Hz), a clock of the same rate, and the signal is put half a field away from it, an
+approximation (see lv1.md, "Video input"). PAL and progressive modes are not followed. A core cannot fix any of this from its side; give the
+signal and the right `field`.
 
 ## What is established and what is not
 

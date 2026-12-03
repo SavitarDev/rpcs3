@@ -291,6 +291,7 @@ namespace rsx
 
 	void display_engine::post_vblank_event(u64 post_event_time)
 	{
+		last_vblank_time = post_event_time;
 		vblank_count++;
 
 		if (m_pump->isHLE)

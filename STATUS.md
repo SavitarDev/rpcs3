@@ -107,7 +107,7 @@ interpreter enters (the "IOP Core" setting, `ppu_compile_supervisor_island`). It
 instruction of the 4.93 image.
 
 The EE+GS core runs on a thread of its own and is held to the console's clock (see "Timing" in
-`PS2_CORE_INTEGRATION.md`); the RSX's video input converts and stores each picture of the GS on a thread of its
+`PS2_CORE_INTEGRATION.md`); the RSX's video input converts and stores each field of the GS's signal on a thread of its
 own too, so that the EE does not wait for it. In the scenes measured the EE's thread is idle about three
 quarters of the time.
 
@@ -119,7 +119,11 @@ The complete lists are at the end of `lv1.md`. The ones that matter most for goi
    chosen for the game among them) and asks the system to boot the PS2 partition; neither the XMB seeing a PS2
    disc nor that boot is implemented, so ps2_emu is booted directly and forgets the cards.
 2. **The RSX's video input.** ps2_emu points the capture at a destination per field parity, which the model
-   follows; the block's own timing (when a field is captured against the line counter ps2_emu reads) is not
+   follows, and the GS's signal is captured as it is put out, a texel for each video clock and a line for each
+   line, without scaling, its fields in the order and parity the GS puts them out; where the capture window lies
+   in the signal is an approximation. ps2_emu's loop follows the display's vertical blank, a separate clock of
+   the same frequency, and the phase between the two is an approximation chosen to keep the jitter of the host
+   away from a field's end (P3: 4 of 6040 fields captured twice or not at all, at a host stall). The block's own timing (when a field is captured against the line counter ps2_emu reads) is not
    modelled, and PAL and progressive signals are not followed.
 3. **The IOP side's speed.** Each register access of ps2_emu's IOP is a round trip to an SPU program through
    RPCS3's threads, some 30 for each SIF exchange. A game that asks an IOP RPC server again as soon as it

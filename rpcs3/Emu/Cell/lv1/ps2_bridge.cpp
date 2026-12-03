@@ -137,10 +137,10 @@ namespace
 		}
 	}
 
-	// A picture of the GS goes to the RSX's video input, as on the console
-	void core_frame(void*, const u32* pixels, u32 width, u32 height, u32 pitch, u32 field)
+	// The GS's video signal goes to the RSX's video input, as on the console
+	void core_field(void*, const u32* pixels, u32 width, u32 lines, u32 pitch, u32 x0, u32 y0, u32 background, u32 field)
 	{
-		lv1_video_in_frame(pixels, width, height, pitch, field);
+		lv1_video_in_field(pixels, width, lines, pitch, x0, y0, background, field);
 	}
 
 	// Load the core next to the emulator and create the EE+GS on the memory the bridge reaches
@@ -194,7 +194,7 @@ namespace
 		host.rom = lv1_ps2_bridge_dma(read_be(bridge, reg_rom_base), 0x400000);
 		host.iop_interrupt = core_iop_interrupt;
 		host.log = core_log;
-		host.frame = core_frame;
+		host.field = core_field;
 		host.ee_core = g_cfg.ps2_emu.ee_core == ps2_cpu_core_type::recompiler ? 1 : 0;
 		host.vu_core = g_cfg.ps2_emu.vu_core == ps2_cpu_core_type::recompiler ? 1 : 0;
 

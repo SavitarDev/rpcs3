@@ -55,6 +55,7 @@ namespace rsx
 
 		// Vblank
 		atomic_t<u64> vblank_count{0};
+		atomic_t<u64> last_vblank_time{0};
 		u64 vblank_at_flip = umax;
 		u64 flip_notification_count = 0;
 
@@ -115,6 +116,9 @@ namespace rsx
 		u64 get_last_guest_flip_timestamp() const { return last_guest_flip_timestamp; }
 		u64 get_last_host_flip_timestamp() const { return last_host_flip_timestamp; }
 		u64 get_vblank_count() const { return vblank_count; }
+
+		// When the last vblank was due on the vblank thread's clock, in the host's microseconds (0 before the first)
+		u64 get_last_vblank_time() const { return last_vblank_time; }
 
 		// Records the finished frame of a context for the next guest flip
 		void queue_frame(const context* ctx, u32 buffer);

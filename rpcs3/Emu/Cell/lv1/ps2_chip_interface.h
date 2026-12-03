@@ -25,7 +25,7 @@ extern "C" {
 #define PS2_CHIP_API
 #endif
 
-#define PS2_CHIP_INTERFACE_VERSION 3
+#define PS2_CHIP_INTERFACE_VERSION 4
 
 typedef struct ps2_chip_host
 {
@@ -43,9 +43,14 @@ typedef struct ps2_chip_host
 	/* A line of the core's log. */
 	void (*log)(void* opaque, int level, const char* message);
 
-	/* A finished frame: the displayed GS buffer as the PCRTC shows it, 32-bit RGBA, and the field of an interlaced
-	   signal the vertical blank begins (0 the even lines, 1 the odd ones, as PCSX2's GSvsync gives it). */
-	void (*frame)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t height, uint32_t pitch, uint32_t field);
+	/* A field of the GS's video signal, put out at the vertical blank that ends it: what the PCRTC sends for each
+	   video clock (VCK) of each line of the field, the two read circuits merged, 32-bit RGBA. The values cover
+	   `width` clocks from clock x0 of a line (counted as DISPLAY's DX counts them) and `lines` lines from line
+	   y0 of the field (counted as DY counts them, halved on an interlaced signal); the rest of the field is the
+	   background, 0x00BBGGRR. field is the field the vertical blank ends (0 the even lines, 1 the odd ones, as
+	   PCSX2's GSvsync gives it); on a signal that is not interlaced both fields have the same lines. */
+	void (*field)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t lines, uint32_t pitch, uint32_t x0,
+		uint32_t y0, uint32_t background, uint32_t field);
 
 	/* How the EE (R5900) and the VUs run: 0 interpreter, 1 recompiler. */
 	uint32_t ee_core;

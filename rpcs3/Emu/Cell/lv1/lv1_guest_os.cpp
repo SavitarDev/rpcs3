@@ -249,6 +249,16 @@ bool lv1_load_guest_os(const ppu_exec_object& elf, const std::string& path)
 	// command queue (spu_thread::mfc_shuffling_used leaves it to the SPEs that need it).
 	g_cfg.core.mfc_transfers_shuffling.set(1);
 
+	// The console's RSX flips a buffer at the display's vertical blank (1001/60000 s at the NTSC rates ps2_emu
+	// sets), which paces ps2_emu's display loop (0x78f94..0x7907c waits for its flips' label 64): the emulator's
+	// other frame limits pace flips on the host's clock at another rate, and that loop then drifts against the
+	// video input's signal, capturing a field twice or not at all at each turn (see lv1_video_in).
+	// APPROXIMATION: the display's rate is taken as NTSC's whatever video mode ps2_emu sets (a PAL one is not
+	// followed, like the video input's signal).
+	g_cfg.video.frame_limit.set(frame_limit_type::_ps3);
+	g_cfg.video.vblank_rate.set(60);
+	g_cfg.video.vblank_ntsc.set(true);
+
 	for (const auto& prog : elf.progs)
 	{
 		lv1.notice("** Segment: p_type=0x%x, p_vaddr=0x%llx, p_filesz=0x%llx, p_memsz=0x%llx, flags=0x%x", prog.p_type, prog.p_vaddr, prog.p_filesz, prog.p_memsz, prog.p_flags);

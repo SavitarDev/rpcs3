@@ -2223,6 +2223,167 @@ namespace
 	// what the partition last stored to it (0 before that), except the status registers below. ps2_emu uses the
 	// audio block's (0x80000), the video input's (0x200000, where the GS's picture comes into the RSX) and the
 	// display's (0x600000).
+	// A field of the GS's signal as the core hands it over (lv1_video_in_field)
+	struct video_in_gs_field
+	{
+		std::vector<u32> pixels;
+		u32 width = 0;
+		u32 lines = 0;
+		u32 x0 = 0;
+		u32 y0 = 0;
+		u32 background = 0;
+		u32 parity = 0;
+
+		// When it came, in the host's microseconds
+		u64 arrival = 0;
+	};
+
+	// The video input's signal, an NTSC interlaced one: 15734 lines a second, 262 lines and 1001/60000 s a field.
+	// The GS makes the signal, so its fields are the GS's, one after the other in the order the core hands them
+	// over, each with its parity, and its clock is the GS's: a field begins every 1001/60000 s, on a grid of the
+	// host's time (`grid`, `slot`) at the rate of the display's vertical blank (the vblank thread's, 1001/60000 s,
+	// lv1_load_guest_os), so that their phase stays as it began, as between two crystals of the same frequency. The
+	// core's fields come irregularly in the host's time (its EE is held to the host's clock a slice at a time, and
+	// runs behind it in slow stretches): the grid starts at least a field's time after the first one came, so that
+	// the ones that come late within that time still begin on their slot, and a field that comes later than its
+	// slot begins on the next one (the field before it lasts a field longer). Before the core puts out fields, the
+	// signal runs on the host's clock alone (lines 0..261 of field n follow each other; the field's parity is n & 1).
+	//
+	// APPROXIMATION: the phase. On the console the GS's and the display's clocks are separate crystals and their
+	// phase is whatever it is when the PS2 mode starts (ps2_emu locks the display to the signal, ExtSync, only for
+	// 240p signals, 0x78aa4..0x78df8). ps2_emu reads the signal's parity a few milliseconds after each of its flips,
+	// which follow the display's vertical blank (0x78f94..0x7907c), and a field goes to the destination it pointed
+	// when the field ends (lv1_video_in_thread). On the console those reads come at the same place of each field; here
+	// they wander by milliseconds with the host's scheduling, and a read that crosses a field's end puts a field into
+	// both destinations, or none. The model takes the phase where the reads are furthest from a field's end: fields
+	// begin half a field after a vertical blank.
+	struct lv1_video_in
+	{
+		std::mutex mutex;
+
+		// Fields come, not begun yet
+		std::deque<video_in_gs_field> pending;
+
+		// The last field of each parity that began
+		video_in_gs_field shown[2];
+		bool shown_valid[2]{};
+
+		// The field the signal is in: a count, when it began, its parity
+		u64 field = 0;
+		u64 start = 0;
+		u32 parity = 0;
+		bool locked = false;
+
+		// The fields' grid: slot n begins at grid + n * 1001000 / 60 us; the slot of the field the signal is in
+		u64 grid = 0;
+		u64 slot = 0;
+	};
+
+	// When slot n of the grid begins
+	u64 video_in_slot_time(const lv1_video_in& vin, u64 slot)
+	{
+		return vin.grid + static_cast<u64>(u128{slot} * 1'001'000 / 60);
+	}
+
+	// Begins the fields that are due at time_us (vin.mutex held)
+	void video_in_advance(lv1_video_in& vin, u64 time_us)
+	{
+		while (!vin.pending.empty())
+		{
+			auto& next = vin.pending.front();
+
+			if (!vin.locked)
+			{
+				// Half a field after a vertical blank, at least a field after the field came
+				const u64 earliest = next.arrival + 1'001'000 / 60;
+				const auto rsx = rsx::get_current_renderer();
+				const u64 vblank = rsx ? rsx->display_ctrl().get_last_vblank_time() : 0;
+
+				if (vblank)
+				{
+					const u64 half = vblank + 1'001'000 / 120;
+					const u64 fields = earliest > half ? static_cast<u64>((u128{earliest - half} * 60 + 1'000'999) / 1'001'000) : 0;
+					vin.grid = half + static_cast<u64>(u128{fields} * 1'001'000 / 60);
+				}
+				else
+				{
+					vin.grid = earliest;
+				}
+
+				vin.slot = 0;
+			}
+			else
+			{
+				// The next slot, or the first that begins after the field came
+				u64 slot = vin.slot + 1;
+
+				if (next.arrival > video_in_slot_time(vin, slot))
+				{
+					slot = static_cast<u64>((u128{next.arrival - vin.grid} * 60 + 1'000'999) / 1'001'000);
+				}
+
+				if (time_us < video_in_slot_time(vin, slot))
+				{
+					break;
+				}
+
+				vin.slot = slot;
+			}
+
+			const u64 at = video_in_slot_time(vin, vin.slot);
+
+			if (time_us < at)
+			{
+				break;
+			}
+
+			vin.field++;
+			vin.start = at;
+			vin.parity = next.parity;
+			vin.locked = true;
+			vin.shown_valid[next.parity] = true;
+			vin.shown[next.parity] = std::move(next);
+			vin.pending.pop_front();
+		}
+	}
+
+	struct video_in_position
+	{
+		u64 field;
+		u32 line;
+		u32 parity;
+
+		// When line 0 of the field began, in the host's microseconds
+		u64 start;
+	};
+
+	video_in_position video_in_now(u64 time_us)
+	{
+		auto& vin = g_fxo->get<lv1_video_in>();
+
+		{
+			std::lock_guard lock(vin.mutex);
+			video_in_advance(vin, time_us);
+
+			// The GS's fields, unless the core has put out none for a tenth of a second
+			if (vin.locked && time_us >= vin.start && time_us - vin.start < 100'000)
+			{
+				const u64 lines = static_cast<u64>(u128{time_us - vin.start} * 15734 / 1'000'000);
+				return {vin.field | 1ull << 63, static_cast<u32>(std::min<u64>(lines, 261)), vin.parity, vin.start};
+			}
+		}
+
+		const u64 lines = static_cast<u64>(u128{time_us} * 15734 / 1'000'000);
+		const u64 field = lines / 262;
+		return {field, static_cast<u32>(lines % 262), static_cast<u32>(field & 1), static_cast<u64>((u128{field} * 262 * 1'000'000 + 15733) / 15734)};
+	}
+
+	// When line `line` of the field at `pos` begins, in the host's microseconds
+	u64 video_in_time(const video_in_position& pos, u32 line)
+	{
+		return pos.start + (u64{line} * 1'000'000 + 15733) / 15734;
+	}
+
 	void rsx_register_store(lv1_state& lv1s, u64 reg, u32 value)
 	{
 		lv1s.gpu_registers[reg] = value;
@@ -2238,26 +2399,6 @@ namespace
 		{
 			lv1_audio_kick(lv1s, *channel);
 		}
-	}
-
-	// The video input's signal, on the host's clock: an NTSC interlaced one, 15734 lines a second and 262 lines a
-	// field (lines 0..261 of field n follow each other; the field's parity is n & 1)
-	struct video_in_position
-	{
-		u64 field;
-		u32 line;
-	};
-
-	video_in_position video_in_now(u64 time_us)
-	{
-		const u64 lines = static_cast<u64>(u128{time_us} * 15734 / 1'000'000);
-		return {lines / 262, static_cast<u32>(lines % 262)};
-	}
-
-	// When line `line` of field `field` begins, in the host's microseconds
-	u64 video_in_time(u64 field, u32 line)
-	{
-		return static_cast<u64>(((u128{field} * 262 + line) * 1'000'000 + 15733) / 15734);
 	}
 
 	u32 rsx_register_load(lv1_state& lv1s, u64 reg)
@@ -2292,20 +2433,19 @@ namespace
 		//   ps2_emu's mode 22 (240p) and 0xc its mode 0, the interlaced one (0x78480..0x78508, 0x78cf0);
 		// - 0x294: bits 16..27 the line coming in now, above 32 outside the vertical blank (0x77d70).
 		// PROOF OF CONCEPT: the block is not modelled. These are the values of an NTSC interlaced signal whatever
-		// the GS puts out (a PAL or progressive one is not followed), and the line follows the host's clock at
-		// 15734 lines a second, not the fields the model writes (lv1_video_in_frame). What the other bits mean has
-		// not been determined.
+		// the GS puts out (a PAL or progressive one is not followed); the fields are the GS's and the lines follow
+		// at 15734 a second (video_in_now). What the other bits mean has not been determined.
 		else if (reg == 0x200290)
 		{
 			value = (value & 0x0000ffffu) | 0xc0000000u | 262u << 16;
 		}
 		else if (reg == 0x200294)
 		{
-			// Bits 16..27 the line and bit 31 the parity of the field the signal is in, which ps2_emu reads in the
-			// field's vertical blank (0x7886c) to point the capture at that field's destination (see
-			// lv1_video_in_frame)
+			// Bits 16..27 the line and bit 31 the parity of the field the signal is in, which ps2_emu reads after
+			// each of its flips (0x7886c) to point the capture at that field's destination (see
+			// lv1_video_in_field)
 			const auto now = video_in_now(get_system_time());
-			lv1s.video_in_read_parity = static_cast<u32>(now.field & 1);
+			lv1s.video_in_read_parity = now.parity;
 			value = (value & ~0x8fff0000u) | now.line << 16 | lv1s.video_in_read_parity << 31;
 		}
 
@@ -2866,12 +3006,16 @@ namespace rsx
 // texture, one field, copies it with a first pass of its own and deinterlaces three fields into 720x480 frames.
 //
 // PROOF OF CONCEPT: the block is not modelled, and the signal's timing is an NTSC interlaced one on the host's
-// clock (video_in_now). At each field of that clock the GS's last picture becomes one field of 240 lines: the lines
-// of the field's parity, every pixel of 720 repeated 4 times across the 2880 texels of a line, which is what the
-// size of the texture suggests; the lines of 0x200284 (bits 16..27) bound the field.
+// clock (video_in_now). The core hands over each field of the GS's signal as the PCRTC puts it out, a value for
+// each video clock (VCK) of each line (ps2_chip_interface.h). The 2880 texels of a captured line are taken as 2880
+// video clocks: NTSC's 720 samples of an active line at 13.5 MHz (ITU-R BT.601) and a GS video clock of four
+// times that, 54 MHz, as VideoModeDividers in PCSX2's GSState.cpp gives it (2560 clocks for 640 pixels a line).
+// A picture of 640 pixels with MAGH 3 thus fills 2560 texels, four for each pixel, and each line of the GS's
+// field is one line of the captured field: nothing is scaled.
+// APPROXIMATION: where the capture window lies in the GS's signal (video_in_h0, video_in_v0), see there.
 //
 // ps2_emu points the capture at one of two destinations by the parity of the field (+176 and +180 of its video
-// input state, 0x150a000 and 0x20ea800 for NTSC): in a field's vertical blank it reads bit 31 of 0x200294 (0x7886c)
+// input state, 0x150a000 and 0x20ea800 for NTSC): after each of its flips it reads bit 31 of 0x200294 (0x7886c)
 // and stores the matching address in bits 4..31 of 0x200218 (0x78c3c, 0x7890c); its first pass samples the second
 // destination as a texture (0x77910, 0x74238). The model captures into the destination ps2_emu stored last the
 // lines of the parity ps2_emu had read when it stored it, so that each destination holds the field ps2_emu takes it
@@ -2881,12 +3025,22 @@ namespace rsx
 
 namespace
 {
-	// One field of the GS's picture into the capture buffer of its parity, on the video input's thread
-	void video_in_field(const u8* pixels, u32 width, u32 height, u32 pitch)
+	// APPROXIMATION: the capture window's place in the GS's signal, which the PS3's video input decides and no
+	// public source gives. Its first texel is video clock 488 of a line, where ITU-R BT.601 begins the active
+	// line of an NTSC signal (122 samples at 13.5 MHz after the line's sync, four clocks a sample), taking DX to
+	// count from that sync; its first line is line 17 of the field, the first line of PCSX2's NTSC window with
+	// overscan (VideoModeOffsetsOverscan, 240 lines from line 17). DX values that games use (636, 640, 652) then
+	// place a picture's pixels on whole groups of four texels.
+	constexpr u32 video_in_h0 = 488;
+	constexpr u32 video_in_v0 = 17;
+
+	// One field of the GS's signal into the capture buffer, on the video input's thread: the field of the parity
+	// of the destination ps2_emu stored last (see above)
+	void video_in_field()
 	{
 		auto& lv1s = g_fxo->get<lv1_state>();
 
-		u32 dest = 0, line_pitch = 0, lines = 0, field = 0;
+		u32 dest = 0, line_pitch = 0, lines = 0, parity = 0;
 
 		{
 			reader_lock lock(lv1s.mutex);
@@ -2897,14 +3051,14 @@ namespace
 				return found != lv1s.gpu_registers.end() ? found->second : 0;
 			};
 
-			// The capture is off, or there is no picture
-			if (!(reg(0x20021c) & 1) || !pixels || !width || !height)
+			// The capture is off
+			if (!(reg(0x20021c) & 1))
 			{
 				return;
 			}
 
 			dest = reg(0x200218);
-			field = lv1s.video_in_dest_parity;
+			parity = lv1s.video_in_dest_parity & 1;
 			line_pitch = reg(0x20021c) & ~0xffu;
 			lines = std::min<u32>((reg(0x200284) >> 16) & 0xfff, 240);
 		}
@@ -2915,8 +3069,6 @@ namespace
 		{
 			return;
 		}
-
-		field &= 1;
 
 		// The destination the partition gave last: bits 4..31 of 0x200218 (bits 0..1 are a mode, ps2_emu 0x78918)
 		const u32 buffer = dest & ~0xfu;
@@ -2934,24 +3086,36 @@ namespace
 
 		const u32 texels = line_pitch / 4;
 
-		for (u32 y = 0; y < lines; y++)
+		// The GS's pixels are R, G, B, A in memory order (the background 0x00BBGGRR); A8R8G8B8 in the RSX's memory
+		// is A, R, G, B
+		const auto put = [](u8* dst, u32 rgba)
 		{
-			// The frame line this field line shows, then the GS picture's line under it
-			const u32 frame_line = y * 2 + field;
-			const u32 src_y = std::min(frame_line * height / (lines * 2), height - 1);
-			const u8* const src = pixels + u64{src_y} * pitch;
-			u8* const dst = s_field.data() + u64{y} * line_pitch;
+			dst[0] = 0xff;
+			dst[1] = static_cast<u8>(rgba);
+			dst[2] = static_cast<u8>(rgba >> 8);
+			dst[3] = static_cast<u8>(rgba >> 16);
+		};
 
-			for (u32 x = 0; x < texels; x++)
+		{
+			auto& vin = g_fxo->get<lv1_video_in>();
+			std::lock_guard lock(vin.mutex);
+
+			// The last field of the parity that began; while the signal has put out none of that parity, the other one
+			const bool valid = vin.shown_valid[parity] || vin.shown_valid[parity ^ 1];
+			const auto& f = vin.shown_valid[parity] || !vin.shown_valid[parity ^ 1] ? vin.shown[parity] : vin.shown[parity ^ 1];
+
+			for (u32 y = 0; y < lines; y++)
 			{
-				const u32 src_x = std::min(x / 4 * width / (texels / 4), width - 1);
-				const u8* const p = src + src_x * 4;
+				u8* const dst = s_field.data() + u64{y} * line_pitch;
+				const u32 line = video_in_v0 + y;
+				const bool in_lines = valid && line >= f.y0 && line - f.y0 < f.lines;
+				const u32* const src = in_lines ? f.pixels.data() + u64{line - f.y0} * f.width : nullptr;
 
-				// The GS's pixels are R, G, B, A in memory order; A8R8G8B8 in the RSX's memory is A, R, G, B
-				dst[x * 4 + 0] = 0xff;
-				dst[x * 4 + 1] = p[0];
-				dst[x * 4 + 2] = p[1];
-				dst[x * 4 + 3] = p[2];
+				for (u32 x = 0; x < texels; x++)
+				{
+					const u32 clock = video_in_h0 + x;
+					put(dst + x * 4, src && clock >= f.x0 && clock - f.x0 < f.width ? src[clock - f.x0] : valid ? f.background : 0);
+				}
 			}
 		}
 
@@ -2976,27 +3140,16 @@ namespace
 		notify_rsx();
 	}
 
-	// The GS's last picture, as the EE+GS core hands it over, and the thread that captures it. The capture follows
-	// the signal's clock (video_in_now), the one ps2_emu follows through the line and parity it reads: in the middle
-	// of each field (line 150, well after the vertical blank in which ps2_emu points the capture) the field's lines
-	// of the GS's last picture go where 0x200218 points. Capturing as the core's pictures came instead put two
-	// fields into one destination now and then, the two clocks being apart, and the picture jumped a line.
-	struct lv1_video_in
-	{
-		std::mutex mutex;
-
-		// The last picture, 4 bytes a pixel, its lines packed
-		std::vector<u8> pixels;
-		u32 width = 0;
-		u32 height = 0;
-	};
-
+	// The thread that captures the signal. The capture follows the signal's clock (video_in_now), the one ps2_emu
+	// follows through the line and parity it reads: when a field ends, the GS's last field of the parity ps2_emu
+	// read when it pointed the capture last (the field that ends, when it pointed it during that field) goes where
+	// 0x200218 points. APPROXIMATION: the video input writes a field's lines as they come in; when within the field
+	// it takes the destination has not been determined, and the model takes the one stored last when the field
+	// ends (see lv1_video_in for the phase that keeps ps2_emu's stores away from that moment).
 	struct lv1_video_in_thread
 	{
 		void operator()()
 		{
-			auto& vin = g_fxo->get<lv1_video_in>();
-			std::vector<u8> pixels;
 			u64 last_field = umax;
 
 			while (thread_ctrl::state() != thread_state::aborting)
@@ -3005,25 +3158,22 @@ namespace
 				const u64 now = get_system_time();
 				const auto pos = video_in_now(now);
 
-				if (pos.field == last_field || pos.line < 150)
+				if (pos.field == last_field)
 				{
-					const u64 at = video_in_time(pos.field == last_field ? pos.field + 1 : pos.field, 150);
-					thread_ctrl::wait_for(std::clamp<u64>(at > now ? at - now : 0, 1, 1000));
+					// The next field's beginning is the GS's to give: look again within a millisecond, or at the
+					// field's end on the signal's clock
+					const u64 end = video_in_time(pos, 262);
+					thread_ctrl::wait_for(std::clamp<u64>(end > now ? end - now : 0, 1, 1000));
 					continue;
 				}
 
-				const u64 field = pos.field;
-				u32 width, height;
-
+				// A field ended (none before the first)
+				if (last_field != umax)
 				{
-					std::lock_guard lock(vin.mutex);
-					pixels = vin.pixels;
-					width = vin.width;
-					height = vin.height;
+					video_in_field();
 				}
 
-				last_field = field;
-				video_in_field(pixels.data(), width, height, width * 4);
+				last_field = pos.field;
 			}
 		}
 
@@ -3031,25 +3181,43 @@ namespace
 	};
 }
 
-void lv1_video_in_frame(const u32* pixels, u32 width, u32 height, u32 pitch, u32 /*field*/)
+void lv1_video_in_field(const u32* pixels, u32 width, u32 lines, u32 pitch, u32 x0, u32 y0, u32 background, u32 field)
 {
-	if (!pixels || !width || !height)
+	video_in_gs_field f;
+
+	if (!pixels)
 	{
-		return;
+		width = lines = 0;
 	}
+
+	f.pixels.resize(usz{width} * lines);
+
+	for (u32 y = 0; y < lines; y++)
+	{
+		std::memcpy(f.pixels.data() + usz{y} * width, reinterpret_cast<const u8*>(pixels) + usz{y} * pitch, usz{width} * 4);
+	}
+
+	f.width = width;
+	f.lines = lines;
+	f.x0 = x0;
+	f.y0 = y0;
+	f.background = background;
+	f.parity = field & 1;
+	f.arrival = get_system_time();
 
 	auto& vin = g_fxo->get<lv1_video_in>();
 	std::lock_guard lock(vin.mutex);
 
-	vin.pixels.resize(usz{width} * height * 4);
-
-	for (u32 y = 0; y < height; y++)
+	// Far behind the core (the host stalled the video input): the oldest two fields go, so that the parities
+	// still alternate
+	while (vin.pending.size() >= 8)
 	{
-		std::memcpy(vin.pixels.data() + usz{y} * width * 4, reinterpret_cast<const u8*>(pixels) + usz{y} * pitch, usz{width} * 4);
+		vin.pending.pop_front();
+		vin.pending.pop_front();
 	}
 
-	vin.width = width;
-	vin.height = height;
+	vin.pending.push_back(std::move(f));
+	video_in_advance(vin, get_system_time());
 }
 
 u8* lv1_ps2_bridge_dma(u32 bus_addr, u32 size)
@@ -5757,7 +5925,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// only sets a flag (0x20ec90) that later calls check.
 		lv1.notice("lv1_gpu_open(arg=0x%x)", in[3]);
 
-		// The thread of the RSX's video input (lv1_video_in_frame)
+		// The thread of the RSX's video input (lv1_video_in_field)
 		g_fxo->need<lv1_video_in>();
 		g_fxo->need<named_thread<lv1_video_in_thread>>();
 
