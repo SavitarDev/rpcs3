@@ -1006,15 +1006,21 @@ ps2_emu's IOP.
   puts out no fields (ps2_emu holds it for about a second while it sets a new display mode up) the signal runs on
   the host's clock with the last format; reporting NTSC-480I there sent ps2_emu from 1080i back to 480i and on
   again without end. 720p and VESA signals, which ps2_emu does not take in, are given NTSC-480I's timing; for
-  288p ps2_emu's table has no texels and 240p's are taken. PAL, 240p and 288p have not been tested. ps2_emu points the capture at one of two destinations by the parity it reads (bit 31
+  288p ps2_emu's table has no texels and 240p's are taken. 240p and 288p have not been tested; PAL-576I reaches Resident Evil 4's menus. ps2_emu points the capture at one of two destinations by the parity it reads (bit 31
   of 0x200294, 0x7886c; 0x78c3c, 0x7890c); the model writes into the destination ps2_emu stored last the lines of
   the parity it had read then, which keeps the weave right when ps2_emu, slower here than on the console, leaves
   a field out. ps2_emu's display loop waits for its flips (label 64, 0x78f94..0x7907c), which the RSX makes at
   the display's vertical blank, and reads the parity a few milliseconds later; it locks the display to the
   signal (HDMIExtSyncProcess, ExtSyncCheck 0x77cf0) only for 240p signals (0x78aa4..0x78df8), so for 480i the two
   clocks are separate crystals of the same frequency, and their phase is whatever it was when the mode started.
-  APPROXIMATION: the display's vertical blank stays at NTSC's rate whatever ps2_emu sets (lv1_load_guest_os), so a
-  PAL signal drifts against it.
+  The display's vertical blank follows the video id of the mode ps2_emu sets (AVB_PARAM's video mode packet,
+  the u32 at +16): lparmgr refuses ids 2, 4 and those above 41 (0x80025c9c), turns the others into an index of
+  its mode table with the jump table at 0x80025d3c, and each entry of that table (0x80039148, 24 bytes) starts
+  with the mode's field rate as a float, 59.94, 50, 60, 23.97, 24 or 47.95 Hz. The model sets RPCS3's vblank
+  rate to it (an integer rate, with the NTSC fixup for the 1000/1001 rates), and RPCS3's vblank thread takes a
+  new rate from its last vertical blank. ps2_emu sends id 16 (480i) for an NTSC game and 3 (576i) for a PAL one (Resident Evil 4, PAL: 50 Hz).
+  APPROXIMATION: before ps2_emu's first mode, the head is taken as running at NTSC's rate; on the console it runs
+  in the mode the GameOS left, which depends on the system's settings.
   APPROXIMATION: the phase, which the model sets with the signal's fields beginning half a field after a vertical
   blank (here ps2_emu's reads wander by milliseconds with the host's scheduling, and a read that crosses a
   field's end captures a field twice or not at all; this phase keeps them furthest from it), and the moment a
@@ -1033,8 +1039,10 @@ ps2_emu's IOP.
 - The guest's printf stub (0x3bc4) is hooked to the log channel `ps2_emu`; it changes nothing the guest sees.
 - `lv1_load_guest_os` forces the PPU interpreter and "MFC Commands Shuffling Limit" 1: the emulator's SPU takes
   the decrementer interrupts of ps2_emu's "timer" program only on that path. It also sets the frame limit to
-  "PS3 Native" and the vblank to 60 Hz with the NTSC fixup (1001/60000 s): flips at the display's vertical blank,
-  as the console's RSX makes them, at the rate of the video input's signal (see "Video input"). The SPU changes in `SPUThread.cpp`
+  "PS3 Native" and the vblank to 60 Hz with the NTSC fixup (1001/60000 s), until ps2_emu sets its video mode:
+  flips at the display's vertical blank, as the console's RSX makes them (see "Video input"). The vblank thread
+  (`RSXDisplayEngine.cpp`) takes a rate set while it runs from its last vertical blank, not from its next
+  second. The SPU changes in `SPUThread.cpp`
   (interrupts taken while stalled on SPU_RdInMbox, SPU_RdEventStat readable while an event is pending, stale
   barrier masks) follow the Cell BE documentation as far as it was read and are limited to lv1's logical SPEs.
 - The LLVM "island" (`ppu_compile_supervisor_island`) compiles ps2_emu's IOP core (0x4aa78..0x4d16c of 4.93).

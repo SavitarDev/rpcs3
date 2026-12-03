@@ -95,8 +95,9 @@ Nothing else has been tested.
   fields a second, P3 at 30); a game whose VU1 work shows the approximation needs "VU1 Core" set to the
   interpreter.
 - **Video.** NTSC-480I (Persona 3 FES, Gran Turismo 4), NTSC-480P and NTSC-1080I (Gran Turismo 4's Screen
-  Settings) are followed and tested; PAL-576I, NTSC-240P and PAL-288P are followed but untested, and the display
-  stays at NTSC's rate for PAL. The screen takes the aspect ps2_emu signals on its AV output: 16:9 for 1080i,
+  Settings) and PAL-576I (Resident Evil 4, PAL, to its menus) are followed and tested; NTSC-240P and PAL-288P are followed
+  but untested. The display's
+  vertical blank follows the rate of the video mode ps2_emu sets (50 Hz for PAL), from lparmgr's mode table. The screen takes the aspect ps2_emu signals on its AV output: 16:9 for 1080i,
   and 4:3 for 480i and 480p when booted directly, since the 16:9 variants come from the XMB's parameter. A game
   set to 16:9 in an SD mode is therefore shown squeezed, as on a console whose TV type is 4:3. The block's own timing of fields is not modelled (see "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
   at the "NEVER" title); whether that is the movie's own effect or the model's has not been determined.
@@ -133,7 +134,7 @@ The complete lists are at the end of `lv1.md`. The ones that matter most for goi
    in the signal is an approximation. ps2_emu's loop follows the display's vertical blank, a separate clock of
    the same frequency, and the phase between the two is an approximation chosen to keep the jitter of the host
    away from a field's end (P3: 4 of 6040 fields captured twice or not at all, at a host stall). The block's own timing (when a field is captured against the line counter ps2_emu reads) is not
-   modelled, and the display's vertical blank keeps NTSC's rate with a PAL signal.
+   modelled.
 3. **The IOP side's speed.** Each register access of ps2_emu's IOP is a round trip to an SPU program through
    RPCS3's threads, some 30 for each SIF exchange. A game that asks an IOP RPC server again as soon as it
    answers needs the exchange done before the EE's next command, or the IOP's other threads starve and the game

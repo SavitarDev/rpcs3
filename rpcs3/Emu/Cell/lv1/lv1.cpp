@@ -1226,13 +1226,53 @@ namespace
 		return 0;
 	}
 
+	// The rate of the vertical blank of a video id, as lparmgr's AV manager sets the head's timing for it
+	// (0x8000d8ec -> 0x8002622c -> 0x800005e4 -> 0x80025c9c). 0x80025c9c refuses ids 2, 4 and those above 41
+	// (0x80025d10, 0x80025d3c) and turns the others into an index of its mode table with the jump table at
+	// 0x80025d3c; 0x8000045c copies the index's entry of that table (0x80039148, 24 bytes each), which starts with
+	// the mode's field rate as a float: 59.94, 50, 60, 23.97, 24 or 47.95 Hz. RPCS3 counts the vertical blank as
+	// an integer rate, slowed by 1000/1001 for the NTSC rates (vblank_ntsc), which gives each of these exactly.
+	struct vblank_refresh
+	{
+		u32 rate;
+		bool ntsc;
+	};
+
+	std::optional<vblank_refresh> video_mode_refresh(u32 vid)
+	{
+		// 0x80025d3c's cases (0x80025de0..0x80025ea8), by video id from 1; 0 for the ids sent to 0x80026040
+		static constexpr u8 mode_index[41] =
+		{
+			2, 0, 4, 0, 5, 6, 8, 9, 10, 11, 12, 13, 16, 17, 18, 1, 4, 7, 14, 15,
+			19, 20, 21, 22, 23, 24, 20, 21, 23, 24, 10, 11, 8, 9, 12, 13, 12, 13, 25, 26,
+			27,
+		};
+
+		// The first word of each entry of 0x80039148, from index 1
+		static constexpr vblank_refresh mode_rate[27] =
+		{
+			{60, true}, {60, true}, {50, false}, {50, false}, {60, true}, {50, false}, {60, false}, {60, true}, {50, false},
+			{60, true}, {50, false}, {60, true}, {50, false}, {24, true}, {24, false}, {60, false}, {60, false}, {60, false},
+			{60, false}, {60, true}, {50, false}, {48, true}, {24, true}, {24, false}, {60, true}, {60, true}, {50, false},
+		};
+
+		if (vid == 0 || vid > std::size(mode_index) || !mode_index[vid - 1])
+		{
+			return std::nullopt;
+		}
+
+		return mode_rate[mode_index[vid - 1] - 1];
+	}
+
 	// What the AV output sends the display, from the partition's AVB_PARAM packet (cid 0x04000001; Linux's
 	// ps3av_pkt_avb_param): after the header four counts, of video mode packets (ps3av_pkt_video_mode, cid
 	// 0x01000002: the head at +8, the width at +22, the height at +26), audio mode packets, AV video packets
 	// (ps3av_pkt_av_video_cs, cid 0x00010001: the aspect at +19, 0 = 16:9, 1 = 4:3) and AV audio packets, each
 	// packet {u16 version, u16 size of what follows the first 4 bytes, u32 cid, ...}. The display shows the head's
 	// picture of that width and height over the whole screen, at the aspect the output signals (the WSS or
-	// HDMI AVI InfoFrame aspect), so RPCS3's presentation is given that size and aspect.
+	// HDMI AVI InfoFrame aspect), so RPCS3's presentation is given that size and aspect. The video mode
+	// packet's video id (Linux's PS3AV_CMD_VIDEO_VID_*, the u32 at +16) also sets the head's timing, and so the
+	// rate of the vertical blank, at which the RSX flips (see video_mode_refresh).
 	void avb_param_to_display(std::span<const u8> packet)
 	{
 		if (packet.size() < 16)
@@ -1256,6 +1296,7 @@ namespace
 
 			if (cid == 0x01000002 && size >= 28)
 			{
+				const u32 vid = read_from_ptr<be_t<u32>>(packet, pos + 16);
 				const u16 width = read_from_ptr<be_t<u16>>(packet, pos + 22);
 				const u16 height = read_from_ptr<be_t<u16>>(packet, pos + 26);
 
@@ -1263,6 +1304,17 @@ namespace
 				{
 					conf.resolution_x = width;
 					conf.resolution_y = height;
+				}
+
+				if (const auto refresh = video_mode_refresh(vid))
+				{
+					g_cfg.video.vblank_rate.set(refresh->rate);
+					g_cfg.video.vblank_ntsc.set(refresh->ntsc);
+					lv1.notice("AV settings: video id %u, the vertical blank at %u%s Hz", vid, refresh->rate, refresh->ntsc ? "*1000/1001" : "");
+				}
+				else
+				{
+					fmt::throw_exception("AV settings: video id %u, which lparmgr refuses (0x80025d10)", vid);
 				}
 			}
 			else if (cid == 0x00010001 && size >= 20)
@@ -2476,9 +2528,8 @@ namespace
 
 			if (!vin.locked)
 			{
-				// Half a field after a vertical blank, at least a field after the field came. APPROXIMATION: the
-				// display's vertical blank keeps NTSC's rate whatever the signal (lv1_load_guest_os), so a signal of
-				// another rate (PAL) drifts against it.
+				// Half a field after a vertical blank, at least a field after the field came (the display's vertical
+				// blank runs at the rate of the video mode ps2_emu sets, avb_param_to_display).
 				vin.timing = next.timing;
 				const u64 earliest = next.arrival + video_in_fields_us(vin.timing, 1);
 				const auto rsx = rsx::get_current_renderer();

@@ -348,6 +348,16 @@ namespace rsx
 			// TODO: exit condition
 			while (!m_pump->is_stopped() && !m_pump->has_unsent_gcm_events() && thread_ctrl::state() != thread_state::aborting)
 			{
+				// A rate set since the last VBLANK (a video mode set by lv1's AV settings) takes effect from that VBLANK
+				if (const u64 rate = g_cfg.video.vblank_rate, period = 1'000'000 + u64{g_cfg.video.vblank_ntsc.get()} * 1000;
+					rate != vblank_rate || period != vblank_period)
+				{
+					start_time += local_vblank_count * vblank_period / vblank_rate;
+					local_vblank_count = 0;
+					vblank_rate = rate;
+					vblank_period = period;
+				}
+
 				// Get current time
 				const u64 current = get_system_time();
 
@@ -376,10 +386,6 @@ namespace rsx
 							// This is in order for multiplication by ratio above to use only small numbers
 							start_time += vblank_period;
 							local_vblank_count = 0;
-
-							// We have a rare chance to update settings without losing precision whenever local_vblank_count is 0
-							vblank_rate = g_cfg.video.vblank_rate;
-							vblank_period = 1'000'000 + u64{g_cfg.video.vblank_ntsc.get()} * 1000;
 						}
 
 						post_vblank_event(post_event_time);
