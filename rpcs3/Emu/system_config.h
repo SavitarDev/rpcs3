@@ -373,7 +373,11 @@ struct cfg_root : cfg::node
 		node_ps2_emu(cfg::node* _this) : cfg::node(_this, "PS2 Emulator") {}
 
 		cfg::_enum<ps2_cpu_core_type> ee_core{ this, "EE Core", ps2_cpu_core_type::recompiler };
-		cfg::_enum<ps2_cpu_core_type> vu_core{ this, "VU Core", ps2_cpu_core_type::recompiler };
+		// The recompiler (PCSX2's microVU) approximates the VUs' floats by clamping, and which clamping a game needs
+		// differs (PCSX2 sets it per game): Gran Turismo 4's text, drawn with VU0, loses letters with microVU on VU0,
+		// which the interpreter avoids at about a tenth of the speed there (five times slower on VU1).
+		cfg::_enum<ps2_cpu_core_type> vu0_core{ this, "VU0 Core", ps2_cpu_core_type::recompiler };
+		cfg::_enum<ps2_cpu_core_type> vu1_core{ this, "VU1 Core", ps2_cpu_core_type::recompiler };
 		cfg::_enum<ps2_gs_renderer_type> gs_renderer{ this, "GS Renderer", ps2_gs_renderer_type::software };
 		cfg::_enum<ps2_cpu_core_type> iop_core{ this, "IOP Core", ps2_cpu_core_type::recompiler }; // ps2_emu's own IOP interpreter (PPE code): interpreted, or compiled with LLVM
 	} ps2_emu{this};

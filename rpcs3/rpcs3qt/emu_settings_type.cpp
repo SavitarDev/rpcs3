@@ -254,7 +254,8 @@ const std::map<emu_settings_type, cfg_location> settings_location =
 
 	// PS2 Emulator
 	{ emu_settings_type::PS2EECore,     get_cfg_location(local_cfg.ps2_emu.ee_core) },
-	{ emu_settings_type::PS2VUCore,     get_cfg_location(local_cfg.ps2_emu.vu_core) },
+	{ emu_settings_type::PS2VU0Core,    get_cfg_location(local_cfg.ps2_emu.vu0_core) },
+	{ emu_settings_type::PS2VU1Core,    get_cfg_location(local_cfg.ps2_emu.vu1_core) },
 	{ emu_settings_type::PS2GSRenderer, get_cfg_location(local_cfg.ps2_emu.gs_renderer) },
 	{ emu_settings_type::PS2IOPCore,    get_cfg_location(local_cfg.ps2_emu.iop_core) },
 

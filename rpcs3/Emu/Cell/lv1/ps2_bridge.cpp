@@ -196,7 +196,8 @@ namespace
 		host.log = core_log;
 		host.field = core_field;
 		host.ee_core = g_cfg.ps2_emu.ee_core == ps2_cpu_core_type::recompiler ? 1 : 0;
-		host.vu_core = g_cfg.ps2_emu.vu_core == ps2_cpu_core_type::recompiler ? 1 : 0;
+		host.vu0_core = g_cfg.ps2_emu.vu0_core == ps2_cpu_core_type::recompiler ? 1 : 0;
+		host.vu1_core = g_cfg.ps2_emu.vu1_core == ps2_cpu_core_type::recompiler ? 1 : 0;
 
 		if (!host.iop_ram || !host.rom)
 		{

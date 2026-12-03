@@ -88,6 +88,12 @@ Nothing else has been tested.
 
 ## What does not
 
+- **VU floats.** A recompiler that approximates the VUs' floats by clamping (PCSX2's microVU) needs a setting
+  that differs from game to game (PCSX2 keeps one per game). Both VUs run on microVU by default. With microVU on
+  VU0 Gran Turismo 4 loses letters of its text ("tart game"); "VU0 Core" set to the interpreter fixes it at some
+  10% of the speed in its races (P3 none). The interpreter on VU1 is 5 to 6 times slower (GT4's races at 5 to 8
+  fields a second, P3 at 30); a game whose VU1 work shows the approximation needs "VU1 Core" set to the
+  interpreter.
 - **Video.** NTSC-480I (Persona 3 FES, Gran Turismo 4), NTSC-480P and NTSC-1080I (Gran Turismo 4's Screen
   Settings) are followed and tested; PAL-576I, NTSC-240P and PAL-288P are followed but untested, and the display
   stays at NTSC's rate for PAL. The screen takes the aspect ps2_emu signals on its AV output: 16:9 for 1080i,

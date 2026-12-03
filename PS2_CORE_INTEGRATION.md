@@ -49,10 +49,11 @@ typedef struct ps2_chip_host
     void (*field)(void* opaque, const uint32_t* rgba, uint32_t width, uint32_t lines, uint32_t pitch, uint32_t x0,
         uint32_t y0, uint32_t background, uint32_t field, uint32_t standard, uint32_t interlaced);
     uint32_t ee_core;        /* 0 interpreter, 1 recompiler */
-    uint32_t vu_core;
+    uint32_t vu0_core;
+    uint32_t vu1_core;
 } ps2_chip_host;
 
-uint32_t  ps2_chip_interface_version(void);            /* PS2_CHIP_INTERFACE_VERSION, 5 */
+uint32_t  ps2_chip_interface_version(void);            /* PS2_CHIP_INTERFACE_VERSION, 6 */
 ps2_chip* ps2_chip_create(const ps2_chip_host* host);
 void      ps2_chip_destroy(ps2_chip* chip);
 void      ps2_chip_reset(ps2_chip* chip);

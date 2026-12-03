@@ -245,7 +245,8 @@ enum class emu_settings_type
 
 	// PS2 Emulator (ps2_emu.self)
 	PS2EECore,
-	PS2VUCore,
+	PS2VU0Core,
+	PS2VU1Core,
 	PS2GSRenderer,
 	PS2IOPCore,
 

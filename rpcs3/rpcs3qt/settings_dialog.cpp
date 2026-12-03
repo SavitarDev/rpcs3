@@ -161,8 +161,10 @@ settings_dialog::settings_dialog(std::shared_ptr<gui_settings> gui_settings, std
 
 		add_combo(emu_settings_type::PS2EECore, tr("EE Core", "PS2 Emulator"),
 			tr("How the Emotion Engine's R5900 runs.\nRecompiler is much faster. Interpreter is slower but easier to debug.", "PS2 Emulator"));
-		add_combo(emu_settings_type::PS2VUCore, tr("VU Core", "PS2 Emulator"),
-			tr("How the vector units VU0 and VU1 run.\nRecompiler is much faster. Interpreter is slower but easier to debug.", "PS2 Emulator"));
+		add_combo(emu_settings_type::PS2VU0Core, tr("VU0 Core", "PS2 Emulator"),
+			tr("How the vector unit VU0 runs.\nInterpreter computes the VU's floats as the console does. Recompiler is faster but approximates them, and some games show it (missing letters in Gran Turismo 4).", "PS2 Emulator"));
+		add_combo(emu_settings_type::PS2VU1Core, tr("VU1 Core", "PS2 Emulator"),
+			tr("How the vector unit VU1 runs.\nRecompiler is much faster but approximates the VU's floats. Interpreter computes them as the console does and is several times slower.", "PS2 Emulator"));
 		add_combo(emu_settings_type::PS2GSRenderer, tr("GS Renderer", "PS2 Emulator"),
 			tr("How the Graphics Synthesizer draws.\nOnly the software renderer is available for now.", "PS2 Emulator"));
 		add_combo(emu_settings_type::PS2IOPCore, tr("IOP Core", "PS2 Emulator"),

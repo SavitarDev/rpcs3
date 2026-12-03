@@ -1317,7 +1317,8 @@ QString emu_settings::GetLocalizedSetting(const QString& original, emu_settings_
 		}
 		break;
 	case emu_settings_type::PS2EECore:
-	case emu_settings_type::PS2VUCore:
+	case emu_settings_type::PS2VU0Core:
+	case emu_settings_type::PS2VU1Core:
 	case emu_settings_type::PS2IOPCore:
 		switch (static_cast<ps2_cpu_core_type>(index))
 		{
