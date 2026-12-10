@@ -175,6 +175,12 @@ namespace
 		// 0x8001b6c0, at most 0x600 bytes; given once by service 9 operation 1)
 		std::vector<u8> inter_lpar_parameter;
 
+		// What lparmgr keeps of the partition it destroyed last (0x800206dc, 0xc000d35d and 0xc000d35e): the operating
+		// system of its record (+24) and the reason of a failed boot (0xc000d1f5, 0x8001c4e0, 0 otherwise); both 0
+		// until a partition is destroyed. Service 9 operation 2 gives them to the partition booted next.
+		u8 last_os = 0;
+		u8 last_failure = 0;
+
 		// sys.boot.gos as lparmgr rewrote it with service 5 (0x8001c004 -> 0x80032ad4), the operating system the
 		// console boots after a power cycle; nothing of the model reads it
 		std::optional<u8> boot_gos;
@@ -279,6 +285,9 @@ namespace
 
 			std::array<slb_entry, 8> slb{};
 			u64 slb_index = 0;
+
+			// MFC_CNTL's suspend request (privilege 2, 0x3000, bit 0)
+			bool mfc_suspend = false;
 		};
 
 		std::map<u64, logical_spe> logical_spes;
@@ -1310,7 +1319,9 @@ namespace
 	// (0xc0000570). Kind 2 is the PlayStation 2 partition, whose class lparmgr picks by the hardware configuration
 	// (0x8001d0c0..0x8001d190): SCE_CELLOS_SYSTEM_MGR_PS2 (PS2_LPAR) when sys.hw.config has bit 8 and not bit 61
 	// (0x8001e9d0, a console with the PS2 chips); default.spp names its image /local_sys0/ps2emu/ps2_emu.self, the
-	// flash FAT the GameOS mounts as /dev_flash. The other kinds and classes have not been followed.
+	// flash FAT the GameOS mounts as /dev_flash. Kind 1 is the GameOS (0x8001e464), whose kernel is RPCS3's lv2: the
+	// emulator boots it as it boots the GameOS at power-on, with the system software's shell, /dev_flash/vsh/module/
+	// vsh.self, the program lv2 starts. The other kinds have not been followed.
 	//
 	// The partition is the emulator's guest: its memory, its threads and the objects of its kernel. The emulator
 	// destroys it and boots the next in the same run (Emulator::SwapPartition), while lv1 and lparmgr (g_lparmgr)
@@ -1319,17 +1330,24 @@ namespace
 	{
 		const bool ps2_chips = !(lv1_sys_hw_config >> 61 & 1) && (lv1_sys_hw_config >> 8 & 1);
 		const std::optional<u64> next_kind = g_lparmgr.next_kind;
+		std::string image;
 
-		if (next_kind != 2 || !ps2_chips)
+		if (next_kind == 1)
+		{
+			image = vfs::get("/dev_flash/vsh/module/vsh.self");
+		}
+		else if (next_kind == 2 && ps2_chips)
+		{
+			image = vfs::get("/dev_flash/ps2emu/ps2_emu.self");
+		}
+		else
 		{
 			fmt::throw_exception("lparmgr: booting partition kind %s after the shutdown has not been followed",
 				next_kind ? fmt::format("%u", *next_kind) : std::string("(none set)"));
 		}
 
-		const std::string image = vfs::get("/dev_flash/ps2emu/ps2_emu.self");
-
-		lv1.success("lparmgr: the partition is shut down; booting PS2_LPAR with %s (inter-lpar parameter of 0x%x bytes)",
-			image, g_lparmgr.inter_lpar_parameter.size());
+		lv1.success("lparmgr: the partition is shut down; booting partition kind %u with %s (inter-lpar parameter of 0x%x bytes)",
+			*next_kind, image, g_lparmgr.inter_lpar_parameter.size());
 
 		Emu.CallFromMainThread([image]()
 		{
@@ -1366,32 +1384,43 @@ namespace
 			g_lparmgr.next_op = op;
 			g_lparmgr.next_os = os;
 
-			// The GameOS's record (its class, 0x8001e464): operating system 1 at +24, and the privileges at +456
-			// with 0x03fbf7ee set on top of what the base class gave. The PlayStation 2 partition's record
-			// (0x8001e364 -> 0x8001e2a8) has not been followed, nor have the operations other than 0x82.
-			if (op != 0x82 || lv1s.laid != gameos_partition_laid)
+			// The partition's record: its operating system at +24 and its privileges at +456. The GameOS's class
+			// (0x8001e464) has operating system 1 and sets 0x03fbf7ee; PS2_LPAR's (0x8001e364 -> 0x8001e2a8) has
+			// operating system 2 and sets 0x0201226c; the base class (0x8001e02c) starts both at 0.
+			const bool gameos = lv1s.laid == gameos_partition_laid;
+
+			if (!gameos && lv1s.laid != ps2_partition_laid)
 			{
-				lv1.warning("System manager: the partition asks for the next operation 0x%x (operating system %u)", op, os);
-				return;
+				fmt::throw_exception("System manager: the next operation from partition LAID 0x%x, whose record has not been followed", lv1s.laid);
 			}
 
-			constexpr u8 gameos_os = 1;
-			constexpr u64 gameos_privileges = 0x03fbf7ee;
+			const u8 own_os = gameos ? 1 : 2;
+			const u64 privileges = gameos ? 0x03fbf7ee : 0x0201226c;
 
-			// Operation 0x82 (0x8001bf88): operating system 4 with privilege 0x400000 goes to 0x8001bfcc, which has
-			// not been followed. Otherwise the partition needs privilege 4 to name operating system 1 and 8 to name
-			// 2 (0x8001bfdc, 0x8001bfe8); without it, or for another operating system, lparmgr logs "can't boot
-			// gos, id=%d (no privilege)" and goes to 0x80020d78, which has not been followed.
+			if (op != 0x82)
+			{
+				// The system's shutdown and reboot (1, 2) and their variants (17, 18), 0x8001bf20: with privilege 2
+				// lparmgr keeps the operation (0xc0000578) and, for a payload byte 0 of 1, ORs the word at +4 into
+				// 0xc00006b0; without it, it logs "can't do sysop %d (no privilege)" and goes to 0x80020d78. What
+				// the shutdown does with these operations has not been followed.
+				fmt::throw_exception("System manager: the next operation 0x%x (operating system %u, privilege %s) has not been followed", op, os, privileges & 2 ? "held" : "not held");
+			}
+
+			// Operation 0x82 (0x8001bf88): operating system 4 with privilege 0x400000 goes to 0x8001bfcc, and a
+			// partition of operating system 4 to its own checks, neither followed. Otherwise the partition needs
+			// privilege 4 to name operating system 1 and 8 to name 2 (0x8001c110 -> 0x8001bfdc, 0x8001bfe8); without
+			// it, or for another operating system, lparmgr logs "can't boot gos, id=%d (no privilege)" and goes to
+			// 0x80020d78, which has not been followed.
 			const u64 needed = os == 1 ? 4 : os == 2 ? 8 : 0;
 
-			if (os == 4 || !(gameos_privileges & needed))
+			if (os == 4 || !(privileges & needed))
 			{
 				fmt::throw_exception("System manager: the next operation 0x82 for operating system %u (0x8001bfcc, 0x8001c0c8) has not been followed", os);
 			}
 
 			// An operating system other than the partition's own is written to the flash parameter sys.boot.gos as
 			// os - 1 (0x8001c004 -> 0x80032ad4; "rewrite %d failed" otherwise)
-			if (os != gameos_os)
+			if (os != own_os)
 			{
 				g_lparmgr.boot_gos = static_cast<u8>(os - 1);
 				lv1.notice("lparmgr: sys.boot.gos is rewritten to %u", os - 1);
@@ -1473,18 +1502,9 @@ namespace
 			u8 command[16]{1, 1};
 			sysmgr_send(lv1s, 3, 0, command);
 
-			// ps2_emu reads port 2 only while it boots (0x1e5ac, 0x1f520..0x1f7cc), so it does not answer the command.
-			// What lparmgr does with a partition that does not answer has not been followed; the model ends the
-			// emulation here.
-			if (lv1s.laid == ps2_partition_laid)
-			{
-				lv1.success("System manager: the PlayStation 2 partition does not answer the shutdown command: emulation ends");
-
-				Emu.CallFromMainThread([]()
-				{
-					Emu.GracefulShutdown(false);
-				});
-			}
+			// The partition takes itself down and then answers with the response (service 2). ps2_emu stops its
+			// pads, its storage, AV and Ethernet devices, closes them, gives back the RSX's context, memory, devices
+			// and itself, and destroys its SPEs (0x20c10 and the functions it calls) before it answers.
 
 			return;
 		}
@@ -1511,6 +1531,9 @@ namespace
 				return;
 			}
 
+			// 0x8001d690: the destruction keeps the partition's operating system and the boot failure reason
+			g_lparmgr.last_os = lv1s.laid == gameos_partition_laid ? 1 : 2;
+			g_lparmgr.last_failure = 0;
 			shutdown_partition();
 			return;
 		}
@@ -1543,18 +1566,28 @@ namespace
 			if (op == 2)
 			{
 				// Operation 2 answers with service 11 and 16 bytes (0x8001c188..0x8001c1e4, built at 0x80019db4):
-				// {2, A, B, 0, C (32 bits), D (64 bits)}. D is +0x60 of lparmgr's object for the partition (0x8001da40),
-				// which only the GameOS class sets (0x8001e464, its privileges); the other classes leave it at 0
-				// (0x8001e02c) and lparmgr computes a boot parameter into it only for "PS3_LPAR" (0x80019754), so D
-				// is 0 for the PS2 partition. A and B (0xc000d35d, 0xc000d35e) are only stored by 0x800206dc and
-				// start at 0: on a boot into the PS2 partition lparmgr's state machine sets them to 0 (0x80018f8c,
-				// 0x80018fc4 -> 0x800188d4) and boots the partition of kind 2 (0x8001e2c0) by the path that does not
-				// touch them (0x8001903c); the others are a failed boot (0x80018b50), no partition of that kind
-				// (0x8001901c) and the destruction of a partition (0x8001d69c). So A and B are 0. C is the system
-				// controller's wake source (0xc000d2d8, 0x800220b8), a value of the hardware that has not been
-				// determined; ps2_emu keeps only byte 15, as a product code if it is 0x83 to 0x8e
-				// (0x1f7a0..0x1f7b0). C is sent as 0 (lv1.md, "Approximations").
+				// {2, A, B, 0, C (32 bits), D (64 bits)}. A and B are the operating system of the partition lparmgr
+				// destroyed last and the reason of a failed boot (0xc000d35d, 0xc000d35e, stored by 0x800206dc from
+				// the destruction at 0x8001d690; the boot of the next kind does not touch them, 0x8001903c), 0 after
+				// the power-on. C is the system controller's wake source (0xc000d2d8, 0x800220b8). D is +0x60 of
+				// lparmgr's object for the partition (0x8001da40): the base class leaves it at 0 (0x8001e02c), and for
+				// "PS3_LPAR" lparmgr fills it with the boot parameter of the system controller's EEPROM (item 98, 8
+				// bytes, 0x800196e8) unless that reads -1, or from its thermal manager (0x800245cc), so it is 0 for
+				// the PS2 partition. ps2_emu keeps only byte 15, as a product code if it is 0x83 to 0x8e
+				// (0x1f7a0..0x1f7b0).
+				//
+				// APPROXIMATION: the wake source and the GameOS's boot parameter are values of the system controller
+				// that have not been determined; the model gives the values RPCS3's lv2 returned from sys_sm_get_params
+				// before it asked lparmgr, wake source 0x200 and boot parameter 7.
 				u8 reply[16]{op};
+				{
+					std::lock_guard lock(g_lparmgr_mutex);
+					reply[1] = g_lparmgr.last_os;
+					reply[2] = g_lparmgr.last_failure;
+				}
+
+				write_to_ptr<be_t<u32>>(reply, 4, 0x200);
+				write_to_ptr<be_t<u64>>(reply, 8, lv1s.laid == gameos_partition_laid ? 7 : 0);
 				sysmgr_send(lv1s, 11, tag, reply);
 				return;
 			}
@@ -3602,6 +3635,42 @@ void lv1_device_access(u64 lpar_addr, u8* data, u32 size, bool store)
 
 			return;
 		}
+		case 0x3000:
+		{
+			// MFC_CNTL, as Linux names its fields (arch/powerpc/include/asm/spu.h, spu_priv2.mfc_control_RW): bit 0
+			// asks the MFC to suspend its DMA queue (0 resumes it), bit 4 masks the suspension, bit 15 purges the queue and bit 32
+			// restarts a command; bits 8:9 read 1 while the suspension is in
+			// progress and 3 once it is complete; bit 14 reads 1 with the DMA queues empty; bit 40 is the SPU
+			// decrementer's state, 1 while it runs. ps2_emu sets bit 0, stops the SPU (SPU_RunCntl 0) and waits for
+			// bits 8:9 to read 3 before it destroys the SPE (0x1d23c). The emulator's MFC carries a command out when the
+			// SPU issues it; only a command held behind a fence, a barrier or a list stall waits in its queue, which
+			// moves on when the SPU runs again. So the queue is suspended as soon as it is asked, if it is empty: a
+			// suspension with commands waiting has not been followed. The purge (bit 15) and restart (bit 32)
+			// requests have not been followed either; the key protection state (bits 33:34) is not modelled and
+			// reads 0.
+			if (store)
+			{
+				// The status fields (bits 8:9, 14, 24:25, 33:35 and 40) are read only; ps2_emu writes back what it read
+				// with bit 0 set. Of the request bits only the suspension has been followed.
+				if (value & (1ull << 4 | 1ull << 15 | 1ull << 32))
+				{
+					fmt::throw_exception("MFC_CNTL 0x%x for logical SPE %u: only the suspend request has been followed", value, spe_id);
+				}
+
+				spe.mfc_suspend = value & 1;
+				return;
+			}
+
+			const bool empty = spu->mfc_size == 0;
+
+			if (spe.mfc_suspend && !empty)
+			{
+				fmt::throw_exception("MFC_CNTL of logical SPE %u: a suspension with %u commands in the DMA queue has not been followed", spe_id, spu->mfc_size);
+			}
+
+			write_to_ptr_unsafe<be_t<u64>>(data, (spe.mfc_suspend ? 1ull | 3ull << 8 : 0) | (empty ? 1ull << 14 : 0) | (spu->is_dec_frozen ? 0 : 1ull << 40));
+			return;
+		}
 		case 0x4058:
 		{
 			// SPU_LSLR, the local store limit. The emulator's SPU always addresses the full 256 KB, so another
@@ -4417,6 +4486,7 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 	u64* const gpr = caller.gpr;
 	const u32 hw_thread = caller.hw_thread;
 	auto& lv1s = g_fxo->get<lv1_state>();
+
 
 	switch (code)
 	{
@@ -5506,20 +5576,54 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 		gpr[3] = LV1_SUCCESS;
 		return;
 	}
+	case 188:
+	case 190:
+	{
+		// lv1_net_stop_tx_dma(bus_id, dev_id, 0) (lv1 4.93 0x307030) and lv1_net_stop_rx_dma(bus_id, dev_id, 0)
+		// (0x3085c8), which ps2_emu makes while it takes itself down: a bus above 4 is ILLEGAL for the first
+		// argument, a bus other than 1 NO_ENTRY for it, a device other than 0 NO_ENTRY for the second, and the
+		// device has to be in state 2 (opened, WRONG_STATE without an argument, 0x307114, 0x3086ac). Then the
+		// transmit side (0x24386c) forgets the chain it was given (+40 of its descriptor) and the receive side
+		// (0x24265c) clears the enable bits of the DMA registers; both answer 0. The model's device starts no DMA
+		// (187 and 189 are not followed), so there is nothing to stop.
+		const u64 bus_id = in[3];
+		const u64 dev_id = in[4];
+		lv1.notice("lv1_net_stop_%s_dma(bus_id=%u, dev_id=%u, 0x%x)", code == 188 ? "tx" : "rx", bus_id, dev_id, in[5]);
+
+		if (bus_id > 4)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			return;
+		}
+
+		if (bus_id != 1)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			return;
+		}
+
+		if (dev_id != 0)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			return;
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+		gpr[3] = lv1s.open_devices.contains({1, 0}) ? LV1_SUCCESS : lv1_status(LV1_WRONG_STATE);
+		return;
+	}
 	case 185:
 	case 186:
 	case 187:
-	case 188:
 	case 189:
-	case 190:
 	case 195:
 	case 196:
 	{
-		// The Gigabit Ethernet device's multicast addresses (185, 186), transmit DMA (187, 188) and receive DMA
-		// (189, 190), Linux's lv1_net_* calls, and two more of that family Linux does not name (195, 196); lv1
-		// 4.93 0x307238, 0x3076dc, 0x307498, 0x307030, 0x3087cc, 0x3085c8, 0x307b48, 0x30793c. The device's
-		// traffic is not modelled. ps2_emu does not make these calls with the link down (the model's cable is
-		// unplugged, lv1_net_control 2).
+		// The Gigabit Ethernet device's multicast addresses (185, 186), transmit DMA (187) and receive DMA (189),
+		// Linux's lv1_net_* calls, and two more of that family Linux does not name (195, 196); lv1 4.93
+		// 0x307238, 0x3076dc, 0x307498, 0x3087cc, 0x307b48, 0x30793c. The device's traffic is not modelled.
+		// ps2_emu does not make these calls with the link down (the model's cable is unplugged,
+		// lv1_net_control 2).
 		fmt::throw_exception("lv1 net call %u(0x%x, 0x%x, 0x%x, 0x%x, 0x%x): not implemented", code, in[3], in[4], in[5], in[6], in[7]);
 	}
 	case 117:
@@ -5667,21 +5771,288 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 		return;
 	}
 	case 54:
+	{
+		// lv1_destruct_logical_spe(spe_id) (lv1 4.93 0x2fd878): the id has to name an object of the partition of the
+		// logical SPE type (0x2fd684: the object table, type 0x3000000000000000 at +48), NO_ENTRY for the first
+		// argument otherwise. Then the object's destruction (0x2f999c with 0x2fb018): the SPE's bindings let go (the
+		// list at +88, each through its own method), its class's destructor (+40 of its vtable) releases the physical
+		// SPE, its windows and the outlets of its interrupt classes. ps2_emu destroys its SPEs while it takes itself
+		// down, after it stopped them (SPU_RunCntl 0) and suspended their MFCs (MFC_CNTL).
+		const u64 spe_id = in[3];
+		lv1.notice("lv1_destruct_logical_spe(spe_id=%u)", spe_id);
+
+		if (caller.ppu)
+		{
+			caller.ppu->state += cpu_flag::wait;
+		}
+
+		std::unique_lock lock(lv1s.mutex);
+		const auto found = lv1s.logical_spes.find(spe_id);
+
+		if (found == lv1s.logical_spes.end())
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			return;
+		}
+
+		const auto spu = std::exchange(found->second.spu, {});
+
+		for (const u64 outlet : found->second.outlets)
+		{
+			lv1s.outlets.erase(outlet);
+			lv1s.object_ids.erase(outlet);
+		}
+
+		lv1s.spe_regions.erase(found->second.lpar_addr);
+		lv1s.spe_regions.erase(found->second.shadow_lpar_addr);
+		lv1s.lpar_addresses.erase(found->second.lpar_addr);
+		lv1s.lpar_addresses.erase(found->second.shadow_lpar_addr);
+		lv1s.logical_spes.erase(found);
+		lv1s.object_ids.erase(spe_id);
+		lock.unlock();
+
+		// The physical SPE is the emulator's raw SPU that lv1_enable_logical_spe started: it stops here and runs no
+		// more. The emulator frees its local store and its id with the partition (the run's Kill): freed here, as
+		// RPCS3's lv2 frees a raw SPU, the teardown of the partition that follows fails.
+		if (spu)
+		{
+			*spu = thread_state::aborting;
+			(*spu)();
+		}
+
+		if (caller.ppu)
+		{
+			caller.ppu->check_state();
+		}
+
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
 	case 171:
+	{
+		// lv1_close_device(bus_id, dev_id) (lv1 4.93 0x306eec -> 0x2373b0): a bus above 4 is an illegal first
+		// argument; the bus and the device are found as for the other device calls (0x2363e0, 0x236594: NO_ENTRY).
+		// On bus 1, device 0 (the Gigabit Ethernet) first has its traffic stopped (0x23e240) and devices 1 and 2 (the
+		// USB controllers, 0x23d0f8) the I/O windows the partition's DMA regions programmed cleared (0x23d830 ->
+		// 0x23d3a8); then the device's own close method runs (+32 of its vtable). For the south bridge's devices
+		// (0x2294d4, vtables 0x35c5d8 and 0x35c878) and the storage devices (0x253fa0, vtable 0x35d9b8) it is the
+		// same: a device the partition does not hold is WRONG_STATE (0x229580; 0x25477c through +48), the
+		// partition's outstanding requests are cancelled (storage, +232 -> 0x256130) and its holder entry removed
+		// (+240 -> 0x256750), and the partition's DMA and MMIO regions on the device are released (0x226a58,
+		// 0x2260dc, which walk the device's lists).
+		const u64 bus_id = in[3];
+		const u64 dev_id = in[4];
+		lv1.notice("lv1_close_device(bus_id=%u, dev_id=%u)", bus_id, dev_id);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_sb_device(lv1s, "lv1_close_device", bus_id, dev_id, false))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		if (!lv1s.open_devices.contains({bus_id, dev_id}))
+		{
+			gpr[3] = lv1_status(LV1_WRONG_STATE);
+			return;
+		}
+
+		if (bus_id == 4)
+		{
+			// The model's storage requests run one at a time per device and are not cancelled midway; a close with
+			// one running or queued has not been followed
+			if (dev_id < lv1s.storage_running.size() && (lv1s.storage_running[dev_id] || !lv1s.storage_queued[dev_id].empty()))
+			{
+				fmt::throw_exception("lv1_close_device(): storage device %u closed with a request in progress (0x256130) has not been followed", dev_id);
+			}
+
+			lv1s.storage_requests.erase(dev_id);
+			lv1s.storage_open_flags.erase(dev_id);
+			lv1s.storage_events.erase(dev_id);
+
+			if (dev_id == umax)
+			{
+				lv1s.storage_session.reset();
+			}
+		}
+
+		std::erase_if(lv1s.dma_regions, [&](const auto& region)
+		{
+			return std::get<0>(region.first) == bus_id && std::get<1>(region.first) == dev_id;
+		});
+
+		std::erase_if(lv1s.io_regions, [&](const auto& region)
+		{
+			if (region.second.bus_id != bus_id || region.second.dev_id != dev_id)
+			{
+				return false;
+			}
+
+			lv1s.lpar_addresses.erase(region.first);
+			return true;
+		});
+
+		lv1s.open_devices.erase({bus_id, dev_id});
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
 	case 173:
+	{
+		// lv1_unmap_device_mmio_region(bus_id, dev_id, lpar_addr) (lv1 4.93 0x306c10 -> 0x237168): a bus above 4 is
+		// an illegal first argument; the bus and the device as for the other device calls (0x2363e0, 0x236594); the
+		// Gigabit Ethernet device, which has no MMIO regions, an illegal third (0x237238); then the device's regions
+		// (0x228ac4: its eight slots, 0x225b14) are searched for one the partition mapped at lpar_addr, NO_ENTRY
+		// when there is none, and that one is taken out of the partition (0x22996c).
+		const u64 bus_id = in[3];
+		const u64 dev_id = in[4];
+		const u64 lpar_addr = in[5];
+		lv1.notice("lv1_unmap_device_mmio_region(bus_id=%u, dev_id=%u, lpar_addr=0x%x)", bus_id, dev_id, lpar_addr);
+
+		if (bus_id > 4)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			return;
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_sb_device(lv1s, "lv1_unmap_device_mmio_region", bus_id, dev_id, false))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		if (bus_id == 1 && dev_id == 0)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			return;
+		}
+
+		const auto region = lv1s.io_regions.find(lpar_addr);
+
+		if (region == lv1s.io_regions.end() || region->second.bus_id != bus_id || region->second.dev_id != dev_id)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY);
+			return;
+		}
+
+		lv1s.io_regions.erase(region);
+		lv1s.lpar_addresses.erase(lpar_addr);
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
 	case 211:
+	{
+		// lv1_gpu_close() (lv1 4.93 0x20d4b4 -> 0x20c374). With lv1's flag 0x363f08 clear (see lv1_gpu_device_map):
+		// with sys.lv1.rsxenable at most 1, NO_ENTRY (as for lv1_gpu_open); with nobody owning the RSX (0x35b4c4 at
+		// 0xff) success; owned by another partition, ILLEGAL; otherwise the device object is torn down with what
+		// it put into the partition (0x20bbc0, 0x2c1574) and the RSX is free again.
+		lv1.notice("lv1_gpu_close()");
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (lv1s.gpu_opened)
+		{
+			for (const auto& [addr, region] : lv1s.gpu_regions)
+			{
+				lv1s.lpar_addresses.erase(addr);
+			}
+
+			lv1s.gpu_regions.clear();
+			lv1s.gpu_local_units.clear();
+			lv1s.gpu_memory_slots = {};
+			lv1s.gpu_context_allocated = false;
+			lv1s.gpu_opened = false;
+		}
+
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
 	case 213:
+	{
+		// lv1_gpu_device_unmap(dev_id) (lv1 4.93 0x20d774). With lv1's flag 0x363f08 clear the ids are not
+		// restricted: the calling partition's RSX device (ILLEGAL without one), then 0x20b3ec: an id above 15 is
+		// ILLEGAL, device 1 goes to its own object (+256, 0x21f4bc, not followed), and for the others the mapping
+		// kept for the id (+72 + id * 8) is taken out of the partition (0x2dd3d8), NO_ENTRY when there was none.
+		const u64 gpu_dev_id = in[3];
+		lv1.notice("lv1_gpu_device_unmap(dev_id=%u)", gpu_dev_id);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (!lv1s.gpu_opened || gpu_dev_id > 15)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			return;
+		}
+
+		if (gpu_dev_id == 1)
+		{
+			fmt::throw_exception("lv1_gpu_device_unmap(): device 1 (0x21f4bc) has not been followed");
+		}
+
+		for (auto it = lv1s.gpu_regions.begin(); it != lv1s.gpu_regions.end(); ++it)
+		{
+			if (it->second.gpu_dev_id == gpu_dev_id)
+			{
+				lv1s.lpar_addresses.erase(it->first);
+				lv1s.gpu_regions.erase(it);
+				gpr[3] = LV1_SUCCESS;
+				return;
+			}
+		}
+
+		gpr[3] = lv1_status(LV1_NO_ENTRY);
+		return;
+	}
 	case 216:
+	{
+		// lv1_gpu_memory_free(memory_handle) (lv1 4.93 0x20f174). With lv1's flag 0x363f08 clear: the memory object
+		// the handle names (0x211608), ILLEGAL without one; BUSY while one of the 16 contexts uses it (0x2134e4,
+		// the context's +16); otherwise its blocks go back to the bitmaps and its tiles are cleared (0x2126b0).
+		const u64 memory_handle = in[3];
+		lv1.notice("lv1_gpu_memory_free(memory_handle=0x%x)", memory_handle);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (!lv1s.gpu_opened || memory_handle != (0 ^ 0x5a5a5a5a) || !lv1s.gpu_memory_slots[0])
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			return;
+		}
+
+		if (lv1s.gpu_context_allocated)
+		{
+			gpr[3] = lv1_status(LV1_BUSY);
+			return;
+		}
+
+		std::fill(lv1s.gpu_local_units.begin(), lv1s.gpu_local_units.end(), false);
+		lv1s.gpu_memory_slots[0] = false;
+		lv1s.gpu_memory_size = 0;
+		lv1s.gpu_memory_tiles = 0;
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
 	case 218:
 	{
-		// What ps2_emu calls to give resources back: lv1_destruct_logical_spe (54, lv1 4.93 0x2fd878), lv1_close_device
-		// (171, 0x306eec), lv1_unmap_device_mmio_region (173, 0x306c10), lv1_gpu_close (211, 0x20d4b4),
-		// lv1_gpu_device_unmap (213, 0x20d774), lv1_gpu_memory_free (216, 0x20f174) and lv1_gpu_context_free
-		// (218, 0x20fd78). ps2_emu makes them only while it takes itself down (0x3f38, 0x20c54..0x20c80), after
-		// it has asked the system manager to shut the partition down, which ends the emulation first. What lv1
-		// does for them has not been followed (lv1_destruct_logical_spe, for one, goes through a method of the
-		// logical SPE's class, 0x2fb018 -> +40 of its vtable).
-		fmt::throw_exception("lv1 hypercall %u(0x%x, 0x%x, 0x%x, 0x%x) gives a resource back: not implemented", code, in[3], in[4], in[5], in[6]);
+		// lv1_gpu_context_free(context_handle) (lv1 4.93 0x20fd78). With lv1's flag 0x363f08 clear: the context the
+		// handle names among the device's three (0x212c70), ILLEGAL for the first argument otherwise; then the
+		// context is torn down (0x215c80) and its slot emptied.
+		const u64 context_handle = in[3];
+		lv1.notice("lv1_gpu_context_free(context_handle=0x%x)", context_handle);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (!lv1s.gpu_context_allocated || context_handle != (0 ^ 0x55555555))
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			return;
+		}
+
+		lv1s.gpu_context_allocated = false;
+		gpr[3] = LV1_SUCCESS;
+		return;
 	}
 	case 73:
 	{
@@ -6497,8 +6868,10 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 		// lv1_free_device_dma_region(bus_id, dev_id, dma_addr) (lv1 4.93 0x306918 -> 0x236e3c): a bus above 4 is an
 		// illegal first argument (0x306a58); the device as for the other DMA calls (0x2363e0, 0x236594); then the
 		// region whose I/O address is dma_addr (the device's method +200, 0x22622c), an illegal third argument when
-		// none starts there (0x22635c). The USB controllers' window (0x236f0c -> 0x23d0f8) and a region that still
-		// has mappings have not been followed.
+		// none starts there (0x22635c). For the USB controllers (0x236f0c -> 0x23d0f8, 0x23d644) the same release
+		// is followed by the clearing of the controller's I/O window that the region's allocation programmed
+		// (0x23d6f8..0x23d794), which the model does not keep. A region that still has mappings has not been
+		// followed.
 		const u64 bus_id = in[3];
 		const u64 dev_id = in[4];
 		const u64 dma_addr = in[5];
@@ -6516,11 +6889,6 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 		{
 			gpr[3] = status;
 			return;
-		}
-
-		if (bus_id == 1 && (dev_id == 1 || dev_id == 2))
-		{
-			fmt::throw_exception("lv1_free_device_dma_region(): a USB controller's window (0x23d0f8) has not been followed");
 		}
 
 		const auto region = lv1s.dma_regions.find({bus_id, dev_id, dma_addr});

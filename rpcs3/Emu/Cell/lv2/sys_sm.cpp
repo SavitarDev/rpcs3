@@ -11,16 +11,62 @@
 
 LOG_CHANNEL(sys_sm);
 
-error_code sys_sm_get_params(vm::ptr<u8> a, vm::ptr<u8> b, vm::ptr<u32> c, vm::ptr<u64> d)
+error_code sys_sm_get_params(vm::ptr<u64> a, vm::ptr<u64> b, vm::ptr<u64> c, vm::ptr<u64> d)
 {
-	sys_sm.todo("sys_sm_get_params(a=*0x%x, b=*0x%x, c=*0x%x, d=*0x%x)", a, b, c, d);
+	sys_sm.notice("sys_sm_get_params(a=*0x%x, b=*0x%x, c=*0x%x, d=*0x%x)", a, b, c, d);
 
-	if (a) *a = 0; else return CELL_EFAULT;
-	if (b) *b = 0; else return CELL_EFAULT;
-	if (c) *c = 0x200; else return CELL_EFAULT;
-	if (d) *d = 7; else return CELL_EFAULT;
+	// lv2 4.93 0xa798. The check of the caller's rights (0x3560 with the mask at -32096 of the TOC, failing with
+	// 0x80010003) is not modelled, as for sys_sm_get_hw_config. The four values lparmgr gave the kernel at its boot
+	// (system manager service 11, see lv2_sm_get_params) are copied out as doublewords in the order a, b, d, c, each
+	// copy failing with 0x8001000d (0xa898..0xa8f8): a and b the operating system of the partition lparmgr destroyed
+	// last and the reason of a failed boot, c the system controller's wake source, d the boot parameter.
+	u8 va = 0;
+	u8 vb = 0;
+	u32 vc = 0;
+	u64 vd = 0;
+	lv2_sm_get_params(va, vb, vc, vd);
 
+	for (const auto& [ptr, value] : {std::pair{a, u64{va}}, std::pair{b, u64{vb}}, std::pair{d, vd}, std::pair{c, u64{vc}}})
+	{
+		if (!vm::check_addr(ptr.addr(), vm::page_writable, 8))
+		{
+			return CELL_EFAULT;
+		}
+
+		*ptr = value;
+	}
+
+	sys_sm.notice("sys_sm_get_params() -> a=%u, b=%u, c=0x%x, d=0x%x", va, vb, vc, vd);
 	return CELL_OK;
+}
+
+error_code sys_sm_get_inter_lpar_parameter(vm::ptr<void> buffer, u64 size)
+{
+	sys_sm.notice("sys_sm_get_inter_lpar_parameter(buffer=*0x%x, size=0x%x)", buffer, size);
+
+	// lv2 4.93 0xa650. The rights check (0x3560, 0x80010003) is not modelled, as above. lv2 allocates a kernel buffer
+	// of size bytes (0x64824, 0x80010001 without one), takes the parameter lparmgr gave it (0x261d38, waiting up to 10
+	// seconds: 0x8001000b; 0x80010002 for a parameter larger than size), copies it out (0xf86c, 0x8001000d) and
+	// answers its size, 0 when there is none.
+	std::vector<u8> parameter;
+
+	if (const s32 status = lv2_sm_get_inter_lpar_parameter(parameter, size))
+	{
+		return not_an_error(status);
+	}
+
+	if (!parameter.empty())
+	{
+		if (!vm::check_addr(buffer.addr(), vm::page_writable, static_cast<u32>(parameter.size())))
+		{
+			return CELL_EFAULT;
+		}
+
+		std::memcpy(buffer.get_ptr(), parameter.data(), parameter.size());
+	}
+
+	sys_sm.notice("sys_sm_get_inter_lpar_parameter() -> 0x%x bytes", parameter.size());
+	return not_an_error(static_cast<s32>(parameter.size()));
 }
 
 error_code sys_sm_get_hw_config(vm::ptr<u8> unknown, vm::ptr<u64> config)

@@ -13,6 +13,9 @@
 #include "util/asm.hpp"
 
 #include <bit>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 #include <deque>
 #include <future>
 #include <functional>
@@ -2898,10 +2901,9 @@ namespace
 	// reads its messages (0x264b68). The messages are Linux's struct ps3_sys_manager_header (16 bytes: version 1, header
 	// size 16, payload size, service id, request tag) and the payload.
 	//
-	// Not modelled: what lv2's boot sends next (0x265524..0x26559c: service 9 ops 2 and 1, asking lparmgr for the boot
-	// parameters and the inter-lpar parameter, and service 8 with the attributes 0x1f), since what lv2 does with the
-	// answers (services 11 and 10, 0x261a94 and 0x261ac0) has not been followed; and the check at 0x2642d8 (0x22a338),
-	// after which lv2 sets the next operation 0x200 and sends it at once.
+	// Not modelled: service 8 with the attributes 0x1f that lv2's boot sends later (0x26559c -> 0x263e60), after which
+	// lparmgr would send the partition its events (services 4, 20 and the others of 0x264c70, not followed); and the
+	// check at 0x2642d8 (0x22a338), after which lv2 sets the next operation 0x200 and sends it at once.
 	struct lv2_sysmgr
 	{
 		struct proxy_context
@@ -2928,6 +2930,32 @@ namespace
 		// The kernel's shutdown has started (0x475621)
 		atomic_t<bool> shutting_down{false};
 
+		// What lparmgr answered (0x261a94, 0x261ac0): the boot parameters of service 11 (A at +2032, B at +2033, D at
+		// +2040, C at +2048) and the inter-lpar parameter of service 10 (+488, its size at +2024, at most 0x600
+		// bytes), and the events their arrival sets (+2320: 1 and 2), which stay set
+		std::mutex param_mutex;
+		std::condition_variable param_cv;
+		u64 events = 0;
+		u8 boot_a = 0;
+		u8 boot_b = 0;
+		u32 boot_c = 0;
+		u64 boot_d = 0;
+		std::vector<u8> inter_lpar_parameter;
+
+		void set_events(u64 bits)
+		{
+			std::lock_guard lock(param_mutex);
+			events |= bits;
+			param_cv.notify_all();
+		}
+
+		// 0x261b24: waits up to 10 seconds (the callers' 0x989680 microseconds) for the events; 0x8001000b when they
+		// do not come
+		bool wait_events(u64 bits, std::unique_lock<std::mutex>& lock)
+		{
+			return param_cv.wait_for(lock, std::chrono::seconds(10), [&]() { return (events & bits) != 0; });
+		}
+
 		std::unique_ptr<named_thread<proxy_context>> thread;
 
 		lv2_sysmgr() = default;
@@ -2950,6 +2978,14 @@ namespace
 			port.initialize();
 			irq.add(port);
 			thread = std::make_unique<named_thread<proxy_context>>("_sysm_proxy", proxy_context{this});
+
+			// 0x265518..0x265530: service 9 (0x2646d8: {1, operation}, 8 bytes) asking lparmgr for the boot
+			// parameters (operation 2) and then the inter-lpar parameter (operation 1)
+			for (const u8 op : {2, 1})
+			{
+				u8 request[8]{1, op};
+				send(9, request);
+			}
 		}
 
 		// 0x261e84: a message written whole to the port
@@ -3008,9 +3044,43 @@ namespace
 				switch (service)
 				{
 				case 3: command(payload); break;
-				case 4:
 				case 10:
+				{
+					// 0x261ac0: the halfword at +2 is the size, at most 0x600, of the parameter at +8
+					const usz length = payload.size() < 4 ? 0 : std::min<usz>(read_from_ptr<be_t<u16>>(payload, 2), 0x600);
+
+					if (payload.size() < 8 + length)
+					{
+						fmt::throw_exception("lv2: an inter-lpar parameter of 0x%x bytes in 0x%x: what lv2 copies past the message has not been determined", length, payload.size());
+					}
+
+					{
+						std::lock_guard lock(param_mutex);
+						inter_lpar_parameter.assign(payload.begin() + 8, payload.begin() + 8 + length);
+					}
+
+					set_events(2);
+					break;
+				}
 				case 11:
+				{
+					if (payload.size() < 16)
+					{
+						fmt::throw_exception("lv2: boot parameters of 0x%x bytes: what lv2 reads past the message has not been determined", payload.size());
+					}
+
+					{
+						std::lock_guard lock(param_mutex);
+						boot_a = payload[1];
+						boot_b = payload[2];
+						boot_c = read_from_ptr<be_t<u32>>(payload, 4);
+						boot_d = read_from_ptr<be_t<u64>>(payload, 8);
+					}
+
+					set_events(1);
+					break;
+				}
+				case 4:
 				case 20:
 				case 14: case 16: case 18: case 22: case 26: case 28: case 30: case 32: case 34: case 36: case 38: case 40:
 				case 44: case 46: case 48: case 50: case 52: case 54: case 56: case 58: case 60:
@@ -3070,6 +3140,44 @@ u32 lv2_sm_shutdown(u16 op, std::span<const u8> parameter)
 
 	u8 request[16]{1, 1};
 	sm.send(1, request);
+	return 0;
+}
+
+void lv2_sm_get_params(u8& a, u8& b, u32& c, u64& d)
+{
+	auto& sm = g_fxo->get<lv2_sysmgr>();
+	std::unique_lock lock(sm.param_mutex);
+
+	// 0x261cec, 0x261ca0, 0x261c54, 0x261c00: each waits for lparmgr's answer and panics without it (0x26d5c8)
+	if (!sm.wait_events(1, lock))
+	{
+		fmt::throw_exception("lv2: lparmgr did not give the boot parameters (the panic of 0x261d30)");
+	}
+
+	a = sm.boot_a;
+	b = sm.boot_b;
+	c = sm.boot_c;
+	d = sm.boot_d;
+}
+
+s32 lv2_sm_get_inter_lpar_parameter(std::vector<u8>& out, u64 size)
+{
+	auto& sm = g_fxo->get<lv2_sysmgr>();
+	std::unique_lock lock(sm.param_mutex);
+
+	// 0x261d38: the wait (0x8001000b when lparmgr does not answer), then a parameter larger than the caller's buffer
+	// is 0x80010002; otherwise lv2 copies it, and keeps it for the next call
+	if (!sm.wait_events(2, lock))
+	{
+		return static_cast<s32>(0x8001000b);
+	}
+
+	if (sm.inter_lpar_parameter.size() > size)
+	{
+		return static_cast<s32>(0x80010002);
+	}
+
+	out = sm.inter_lpar_parameter;
 	return 0;
 }
 

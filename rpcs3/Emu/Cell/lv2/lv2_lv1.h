@@ -74,6 +74,12 @@ s32 lv2_storage_report_devices(u32 storages, u32 start, u32 count, std::vector<u
 // partition's repository node sys.hw.config, through lv1_read_repository_node. Returns lv1's status (0 on success).
 u64 lv2_sm_read_hw_config(u64& config);
 
+// The boot parameters lparmgr gave the kernel (system manager service 11)
+void lv2_sm_get_params(u8& a, u8& b, u32& c, u64& d);
+
+// The inter-lpar parameter lparmgr gave the kernel (service 10), for a buffer of size bytes
+s32 lv2_sm_get_inter_lpar_parameter(std::vector<u8>& out, u64 size);
+
 // sys_sm_shutdown's messages to lparmgr for an operation that goes through it (lv2 4.93 0xa928 from 0xaa68): the
 // parameter, if any, as the inter-lpar parameter (service 10, at most 0x600 bytes), the next operation kept for the
 // shutdown command (the operation's high byte, and the operating system in its low byte), and the shutdown request

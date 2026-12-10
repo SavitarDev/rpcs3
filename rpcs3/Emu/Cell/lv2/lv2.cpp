@@ -453,7 +453,7 @@ const std::array<std::pair<ppu_intrp_func_t, std::string_view>, 1024> g_ppu_sysc
 	BIND_SYSC(sys_sm_get_ext_event2),                       //378 (0x17A)  ROOT
 	BIND_SYSC(sys_sm_shutdown),                             //379 (0x17B)  ROOT
 	BIND_SYSC(sys_sm_get_params),                           //380 (0x17C)  DBG
-	NULL_FUNC(sys_sm_get_inter_lpar_parameter),             //381 (0x17D)  ROOT
+	BIND_SYSC(sys_sm_get_inter_lpar_parameter),             //381 (0x17D)  ROOT
 	NULL_FUNC(sys_sm_initialize),                           //382 (0x17E)  ROOT
 	NULL_FUNC(sys_game_get_temperature),                    //383 (0x17F)  ROOT
 	NULL_FUNC(sys_sm_get_tzpb),                             //384 (0x180)  ROOT

@@ -470,6 +470,14 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
   checks; without a physical SPE the status is 0 and a clear does nothing; otherwise the class's INT_Stat read
   or cleared through the same table. A clear of class 1 with bit 1 also stores the fourth argument, masked
   with 0x4e400000, as the MFC DSISR (0x2fa328): it belongs to class 1 faults and stops.
+- `destruct_logical_spe(spe_id)` (54, 0x2fd878 -> 0x2fd684): NO_ENTRY for an id that is not a logical SPE of
+  the partition; then the object is destroyed (0x2f999c, 0x2fb018) with its physical SPE, windows and outlets.
+  The model stops the raw SPU and forgets the SPE; the SPU's local store and id are freed with the partition,
+  since freeing them in the call breaks the partition's teardown that follows.
+- MFC_CNTL (privilege 2, 0x3000; Linux's `mfc_control_RW`): a store keeps bit 0, the suspend request (the status
+  bits are read-only; the other request bits stop). A load gives the request with the suspend status (bits 8
+  and 9) when set, bit 14 when the DMA queue is empty and bit 40 while the decrementer runs; a suspension with
+  commands queued stops. ps2_emu suspends its SPEs' MFCs before destroying them.
 
 ### The SPE running (SPUThread.cpp, RawSPUThread.cpp)
 
@@ -559,9 +567,14 @@ through its table at 0x8003e020 (services above 0x3d go to service 6's handler).
   (0x8001da40 -> 0x8001d790; other requests go to 0x8001af6c, which stops). lparmgr takes it from a running
   partition only (state 2 at +16), tells its thermal and AV settings managers (0x800194d0, not modelled) and
   sends the partition the **shutdown command**, service 3 with {1, 1} (0x8001aea0), then waits for the
-  response (0xc000d19f). ps2_emu reads port 2 only while it boots (0x1e5ac, 0x1f520..0x1f7cc), so it does not
-  answer; what lparmgr does with a partition that does not answer is not followed, and the model ends the
-  emulation there.
+  response (0xc000d19f). The partition takes itself down and then answers with the response (service 2).
+  ps2_emu does it from its PS button menu ("Quit Game", "Reset Game", "Turn Off the System"): it sends service 5
+  and, for the first and the last, service 10 with a parameter whose code is 2 (quit) or 1 (power off), then
+  service 1; on the command it stops its pads, its storage, AV and Ethernet devices (`net_stop_tx_dma`,
+  `net_stop_rx_dma`), closes them (`close_device`, `unmap_device_mmio_region`), gives back the RSX's
+  devices, memory and context and the RSX itself (`gpu_device_unmap`, `gpu_memory_free`, `gpu_context_free`,
+  `gpu_close`), stops its SPEs (SPU_RunCntl 0, MFC_CNTL's suspend request) and destroys them
+  (`destruct_logical_spe`), 0x20c10 and the functions it calls; then it answers.
 - Service 2, a response (0x8001a724): a type (byte 4) other than 0 is logged and dropped. While lparmgr waits
   after its command, the response shuts the partition down (0x8001d3e0, the process call 0x80032c5c) and the
   state machine destroys it (0x8001d45c) and boots the partition of the next kind (0xc0000570). Kind 2 is the
@@ -571,15 +584,22 @@ through its table at 0x8003e020 (services above 0x3d go to service 6's handler).
   kernel objects are destroyed and `ps2_emu.self` boots in the next one, while lv1 and lparmgr go on. lparmgr's
   state (next operation and kind, the shutdown command's wait, the inter-lpar parameter, `sys.boot.gos`) is
   lparmgr's own (`g_lparmgr`), kept from the console's power-on to its power-off (`lv1_power_off`, when the
-  run stops for any other reason). Other kinds stop.
-- Service 5, the next operation (0x8001beac): byte 1 the operation, byte 2 the operating system. For 0x82 lparmgr
+  run stops for any other reason). Kind 1 boots the GameOS again (`/dev_flash/vsh/module/vsh.self` in the model,
+  since RPCS3's lv2 stands for the kernel and vsh is its first process). Other kinds stop. The response records the
+  partition's operating system (1 or 2) and a boot failure reason of 0 as service 11's A and B (0x8001d690 ->
+  0x800206dc, which the destruction calls with the record's +24 and c000d1f5).
+- Service 5, the next operation (0x8001beac): byte 1 the operation, byte 2 the operating system. Operations 1, 2,
+  17 and 18 need privilege 2 (0x8001bf20, "can't do sysop" otherwise, next operation 50 and 0x80020d78); the
+  PlayStation 2 partition's record (`PS2_LPAR`, 0x8001e364 -> 0x8001e2a8: operating system 2, privileges
+  0x0201226c) does not have it, so ps2_emu asks for 0x82 even to power off. For 0x82 lparmgr
   checks the partition's privileges (+456 of its record; the GameOS class sets 0x03fbf7ee, 0x8001e4cc):
   operating system 1 needs 4 and 2 needs 8 (0x8001bfdc, 0x8001bfe8; without them, or for another one, "can't
   boot gos" and 0x80020d78, not followed), 4 with 0x400000 goes to 0x8001bfcc (not followed). An operating
   system other than the partition's own (+24, 1 for the GameOS) is written to the flash parameter
   `sys.boot.gos` as os - 1 (0x8001c004 -> 0x80032ad4); then the next operation 0x82 and the kind (os 2 -> 2,
-  4 -> 3, 1 -> 1, else 5; 0x8001c080). No answer. The PlayStation 2 partition's record and the other
-  operations (1, 2, 17, 18, 0x8001bf20) are not followed: the model keeps what it asked for.
+  4 -> 3, 1 -> 1, else 5; 0x8001c080). No answer. ps2_emu's "Quit Game" and "Turn Off the System" ask for
+  operating system 1, "Reset Game" for 2 (its own, so `sys.boot.gos` stays). Operations 1, 2, 17 and 18 are
+  not modelled; neither partition asks for them.
 - Service 8, set attributes (0x8001a6b4): the attribute word unmasks the partition's events of four kinds
   (0x80021848); events queued while masked would be sent then, and none of lparmgr's event sources (the
   system controller's buttons and thermal alerts) fires during the boot. No answer. ps2_emu sends 7.
@@ -607,7 +627,8 @@ through its table at 0x8003e020 (services above 0x3d go to service 6's handler).
   been determined. The device type, IDPS
   and PS code carry the target id of the License Area setting (`sys_ss.cpp`), the region of the emulated
   console.
-- Service 9, op 2: service 11 with {2, A, B, 0, C (32 bits), D (64 bits)} (0x8001c188). D is +0x60 of
+- Service 9, op 2: service 11 with {2, A, B, 0, C (32 bits), D (64 bits)} (0x8001c188). A and B are the
+  operating system and boot failure reason the last partition's destruction left (0 at power-on). D is +0x60 of
   lparmgr's object for the partition, set only for the GameOS class (0x8001e464) and computed as a boot
   parameter only for "PS3_LPAR" (0x80019754), so 0 for the PS2 partition. ps2_emu keeps only byte 15, as a
   product code if it is 0x83 to 0x8e (0x1f7a0).
@@ -889,12 +910,6 @@ and descriptors (the Linux PS3 glue):
   table: it stops.
 - `put_iopte` with ioid 0 the partition does not hold, which depends on `sys.pci.share` (see "I/O address
   spaces").
-- **The calls that give resources back** but 117, 119, 175, 177 and 202: `destruct_logical_spe` (54, through a method of
-  the logical SPE's class, 0x2fd878 -> 0x2fb018), `close_device` (171), `unmap_device_mmio_region` (173),
-  `gpu_close` (211), `gpu_device_unmap`
-  (213), `gpu_memory_free` (216) and `gpu_context_free` (218). ps2_emu makes them only while it takes itself
-  down (0x3f38, 0x20c54..0x20c80), after asking the system manager to shut the partition down, which ends the
-  model's emulation first.
 
 ## Approximations
 
@@ -924,11 +939,14 @@ on a CECHA01 replaces any of them.
   window is 0x60000000 with 1 MB for any BAR up to 1 MB; ps2_emu maps the first memory window it finds
   and uses 4 KB of it (0x1d4ec..0x1d528).
 
-- **System manager service 11's C is sent as 0**: the system controller's wake source (0xc000d2d8), a value
-  of the hardware. A and B are determined: lparmgr stores them only through 0x800206dc, they start at 0, and a
-  boot into the PS2 partition (kind 2, 0x8001e2c0) sets them to 0 (0x80018f8c, 0x80018fc4 -> 0x800188d4) and
-  boots by a path that leaves them (0x8001903c). ps2_emu reads only byte 15 of the answer (0x1f770..0x1f7b0),
-  so C cannot change the boot.
+- **System manager service 11's C and D**: C is the system controller's wake source (0xc000d2d8) and the
+  GameOS's D a boot parameter lparmgr computes from system controller values (0x80019754); both are values
+  of the hardware that have not been determined. The model sends C 0x200 and, to the GameOS, D 7, the values
+  RPCS3's lv2 returned from `sys_sm_get_params` before it asked lparmgr; the PS2 partition's D is 0. A and B
+  are determined: lparmgr stores them only through 0x800206dc, they start at 0, and a boot into the PS2
+  partition (kind 2, 0x8001e2c0) sets them to 0 (0x80018f8c, 0x80018fc4 -> 0x800188d4) and boots by a path
+  that leaves them (0x8001903c); a partition's destruction sets them (see service 2). ps2_emu reads only byte
+  15 of the answer (0x1f770..0x1f7b0), so C cannot change its boot.
 - **The Sony registers of the USB OHCI window** (0x800 to 0xfff): the model keeps what was written.
   ps2_emu's reset handshake at 0xff0 (bits 16 and 17 to read back set) and its writes to 0x804 and 0x80c
   are all it does with them.
@@ -1153,11 +1171,18 @@ Its system manager, as modelled:
   high and low bytes are kept, and service 1 {1, 1} asks for the shutdown (0x263e98). lparmgr's shutdown command
   (service 3, type 1, 0x2649cc) is answered with service 5 {2, operation, operating system, 0, 0} (0x263d20) and
   the response, service 2 with type 0 (0x263d94).
+- After starting the thread lv2's boot asks lparmgr for service 9 ops 2 and 1 ({1, op}, 0x265518). Service 11's
+  answer (0x261a94) keeps A (+2032), B (+2033), C (+2048) and D (+2040) and sets event 1; service 10's
+  (0x261ac0) keeps the inter-lpar parameter (at most 0x600 bytes at +488, its size at +2024) and sets event 2.
+  `sys_sm_get_params(a, b, c, d)` (380, 0xa798) waits for event 1 (10 seconds, then the kernel panics,
+  0x261c00..0x261cec) and writes four 64-bit values; `sys_sm_get_inter_lpar_parameter(buffer, size)` (381,
+  0xa650) waits for event 2 (0x261d38), is 0x80010002 for a parameter larger than the size, copies it and
+  returns its size. vsh reads them at boot: after ps2_emu's "Turn Off the System" A is 2 and the parameter's
+  code 1, and vsh powers off (`sys_sm_shutdown(0x100)`, which ends the run).
 - Not modelled: `lv1_gpu_attribute(0x203)` at the start of `sys_sm_shutdown` (RPCS3's lv2 drives the RSX
   itself), the kernel's own shutdown before the answer (0x8a688, 0x8a59c, 0x267a80, the callbacks at 0x363b30),
-  and the messages lv2's boot sends after starting the thread (service 9 ops 2 and 1, service 8 with 0x1f,
-  0x265524..0x26559c), since what lv2 does with lparmgr's answers (0x261a94, 0x261ac0) is not followed. The
-  other services arriving at `_sysm_proxy` (4, 10, 11, 20 and the even ones from 14) stop.
+  service 8 with 0x1f from lv2's boot and the check at 0x2642d8. The other services arriving at `_sysm_proxy`
+  (4, 20 and the even ones from 14) stop.
 
 ### USB devices (`lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`)
 
