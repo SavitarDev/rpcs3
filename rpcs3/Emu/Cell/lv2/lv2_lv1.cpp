@@ -659,6 +659,12 @@ namespace
 		u8 flag_3513 = 1; // +3513 (cleared when the capacity is read; its reader, 0xab948, not followed)
 		u32 plug = umax;
 
+		// +136: the medium polling interval in microseconds that sys_storage_set_medium_polling_interval gave the
+		// device (request 7, 0x284ef0). lv2's poller (*0x479b10, 0x27a6c8) polls the wrappers registered with it at
+		// the smallest of their intervals (0x279d18); a wrapper registers when region 0's record has +56 set
+		// (0x286d44), which no device of the model has (the BD drive's meddling is 1), so nothing reads it.
+		atomic_t<u32> poll_interval = 0;
+
 		// Registration with the storage manager (0x286a94): the manager's object for the device (+64), its kind (+72)
 		// and the device id the manager gave it
 		bool registered = false;
@@ -1913,6 +1919,26 @@ void lv2_storage_close(const std::shared_ptr<lv2_storage_medium_port>& port)
 	p.queue.reset();
 	p.made = false;
 	p.kept = false;
+}
+
+void lv2_storage_set_medium_polling_interval(lv2_storage_medium_port& p, u32 interval)
+{
+	// 0x279048 with request 6: the device found by the handle's session (0x277eb4), which a handle has from its open
+	// to its close; then 0x2817e8 with code 85 queues request 7 (+200 the interval) to the device's worker and waits
+	// for it (0x2852e8). The worker keeps the interval at the wrapper's +136 and completes the request with 0
+	// (0x284ef0 -> 0x284f3c). The request is carried out in the caller's thread, as the model's other requests are.
+	auto& m = g_fxo->get<lv2_storage_manager>();
+	std::lock_guard lock(m.mutex);
+
+	const auto found = m.devices.find(p.device_id & ~(u64{0xff} << 32));
+
+	if (found == m.devices.end() || !found->second.wrapper)
+	{
+		fmt::throw_exception("lv2 storage: polling interval for device 0x%x, which has no session", p.device_id);
+	}
+
+	found->second.wrapper->poll_interval = interval;
+	lv2_lv1.notice("lv2 storage: device 0x%x polls its medium every %u us", found->second.wrapper->device_id, interval);
 }
 
 u32 lv2_storage_configure_medium_event(lv2_storage_medium_port* port, u32 equeue_id, u32& port_id)

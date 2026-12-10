@@ -37,6 +37,10 @@ u32 lv2_storage_open(u64 device_id, std::shared_ptr<lv2_storage_medium_port>& po
 // down and its medium event port disconnected
 void lv2_storage_close(const std::shared_ptr<lv2_storage_medium_port>& port);
 
+// sys_storage_set_medium_polling_interval's part for a handle (0x27d444 -> 0x279048, request 6): the interval kept
+// by the handle's device
+void lv2_storage_set_medium_polling_interval(lv2_storage_medium_port& port, u32 interval);
+
 // sys_storage_configure_medium_event's part (0x27f76c): the port of the handle, or of the manager's own object for
 // a null port (fd 0), made once and connected to the event queue; a kept event is sent. port_id is what the call
 // returns. Returns 0 or the error.

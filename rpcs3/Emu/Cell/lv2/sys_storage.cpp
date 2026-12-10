@@ -345,9 +345,37 @@ error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, vm::ptr<u32
 	return CELL_OK;
 }
 
-error_code sys_storage_set_medium_polling_interval()
+error_code sys_storage_set_medium_polling_interval(u32 fd, u32 interval)
 {
-	sys_storage.todo("sys_storage_set_medium_polling_interval()");
+	sys_storage.notice("sys_storage_set_medium_polling_interval(fd=0x%x, interval=%u)", fd, interval);
+
+	// lv2 4.93 0x27c3e8: fd 0 names the storage manager's own object (*0x479b08), another fd a handle (object type 69,
+	// CELL_ESRCH without it, 0x12410). Then 0x27d444: an interval from 1 to 499999 is CELL_EINVAL (0 and 500000 or
+	// more pass), and an object without a session on a device (+16 0, as the manager's own object always is) takes
+	// it without anything else; a handle's session gives it to its device (lv2_storage_set_medium_polling_interval).
+	std::shared_ptr<lv2_storage_medium_port> medium;
+
+	if (fd)
+	{
+		const auto handle = idm::get_unlocked<lv2_storage>(fd);
+
+		if (!handle)
+		{
+			return CELL_ESRCH;
+		}
+
+		medium = handle->medium;
+	}
+
+	if (interval - 1 <= 499998)
+	{
+		return CELL_EINVAL;
+	}
+
+	if (medium)
+	{
+		lv2_storage_set_medium_polling_interval(*medium, interval);
+	}
 
 	return CELL_OK;
 }

@@ -1074,6 +1074,12 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   commands themselves still carry the pages' partition addresses (0xab2d0 -> 0x7014c).
 - `sys_storage_close` (601, 0x27bd88) takes the id (CELL_ENOENT without it) and tears the handle down (0x27f504):
   its session on the device (0x279300), each async configuration's port and io buffer, and its medium event port.
+- `sys_storage_set_medium_polling_interval` (613, 0x27c3e8 -> 0x27d444) refuses 1 to 499999 microseconds
+  (CELL_EINVAL). fd 0 (the manager's own object, which has no session) takes the interval without anything else. A
+  handle's device keeps it at its wrapper's +136 (request 7). lv2's poller (*0x479b10) polls the wrappers registered
+  with it at the smallest of their intervals. It has none in the model: a wrapper registers only when region 0's
+  record has +56 set (0x286d44), and the BD drive's meddling is 1. The VSH's polling service gives the BD drive
+  500000.
 - `sys_io_buffer_*` (624..627) follow lv2's io buffer (object type 68): blocks rounded up to the alignment, pages
   of the size the flags select, a free list taken in order and a used list. `async_configure` (605) holds an io
   buffer for a handle and makes a port on the event queue; `async_send_device_command` (619) finds the used

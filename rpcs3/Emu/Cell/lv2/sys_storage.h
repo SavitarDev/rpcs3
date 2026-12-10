@@ -78,7 +78,7 @@ error_code sys_storage_get_device_info(u64 device, vm::ptr<StorageDeviceInfo> bu
 error_code sys_storage_get_device_config(vm::ptr<u32> storages, vm::ptr<u32> devices);
 error_code sys_storage_report_devices(u32 storages, u32 start, u32 devices, vm::ptr<u64> device_ids);
 error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, vm::ptr<u32> c);
-error_code sys_storage_set_medium_polling_interval();
+error_code sys_storage_set_medium_polling_interval(u32 fd, u32 interval);
 error_code sys_storage_create_region();
 error_code sys_storage_delete_region();
 error_code sys_storage_execute_device_command(u32 fd, u64 cmd, vm::ptr<char> cmdbuf, u64 cmdbuf_size, vm::ptr<char> databuf, u64 databuf_size, vm::ptr<u32> driver_status);
