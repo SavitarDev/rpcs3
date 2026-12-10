@@ -86,6 +86,7 @@ error_code sys_io_buffer_create(ppu_thread& ppu, u32 block_count, u32 block_size
 	}
 
 	io->stride = utils::align<u64>(block_size, blocks);
+	io->page_size = page_size;
 	io->size = utils::align<u64>(block_count * io->stride, page_size);
 
 	// The pages (0x60394, lv2's kernel memory) and their mapping into the process (0x60530, flag 0x40000)

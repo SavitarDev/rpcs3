@@ -39,6 +39,10 @@ namespace
 		hv_get_virtual_uart_param = 165,
 		hv_configure_virtual_uart_irq = 166,
 		hv_open_device = 170,
+		hv_allocate_device_dma_region = 174,
+		hv_free_device_dma_region = 175,
+		hv_map_device_dma_region = 176,
+		hv_unmap_device_dma_region = 177,
 		hv_connect_interrupt_event_receive_port = 197,
 		hv_storage_read = 245,
 		hv_storage_write = 246,
@@ -624,7 +628,26 @@ namespace
 			// request at +64
 			std::shared_ptr<lv2_storage_medium_port> handle;
 			u64 user_tag = 0;
+
+			// What 0xab2d0 sent, as the addresses lv2 has them (+72 the command block, +80 its size, +88 the data,
+			// +96 its size)
+			u64 cmd_addr = 0;
+			u64 cmd_size = 0;
+			u64 data_addr = 0;
+			u64 data_size = 0;
 		};
+
+		// Pages given to the device for its DMA (0xaa3fc, vtable +48): a table at +3408 under the lock at +3488, by
+		// the pages' address, of the I/O address lv1 gave them, their size and their page size (0xa967c)
+		struct io_mapping
+		{
+			u64 dma = 0;
+			u64 size = 0;
+			u64 page_size = 0;
+		};
+
+		std::mutex io_mutex; // +3488
+		std::map<u64, io_mapping> io_mappings;
 
 		lv1_device_info info;
 		std::mutex mutex; // +3392
@@ -684,6 +707,8 @@ namespace
 		request take_request();
 		void send_device_command(u64 cmd, u64 cmdbuf, u64 cmdbuf_size, u64 databuf, u64 databuf_size, request r);
 		void send_async_command(u32 cmd, u64 in, u32 inlen, u64 out, u32 outlen, std::shared_ptr<lv2_storage_medium_port> handle, u64 tag);
+		s32 give_io_pages(u64 addr, u64 size, u64 page_size);
+		s32 take_back_io_pages(u64 addr);
 	};
 
 	// The listener and the devices it opened (iosys::storage::lv1_device_event_listener)
@@ -762,6 +787,11 @@ namespace
 	{
 		std::lock_guard lock(mutex);
 
+		r.cmd_addr = cmdbuf;
+		r.cmd_size = cmdbuf_size;
+		r.data_addr = databuf;
+		r.data_size = databuf_size;
+
 		const auto out = lv1_gameos_hypercall(hv_storage_send_device_command, {info.dev, cmd, cmdbuf, cmdbuf_size, databuf, databuf_size});
 		const u64 tag = out[1];
 
@@ -793,6 +823,125 @@ namespace
 		}
 
 		send_device_command(cmd, in, inlen, out, outlen, std::move(r));
+	}
+
+	// lv2 4.93 0xaa3fc (vtable +48): pages of lv2's kernel memory given to the device for its DMA. The page size is
+	// that of the kernel's mapping of the pages (0xa8d78), which for an io buffer is the one its flags select
+	// (0x92474). Pages already given are CELL_EEXIST (0xa8110). lv1 reserves I/O addresses for them (0x95808:
+	// lv1_allocate_device_dma_region with flags 0, CELL_EABORT when it fails) and maps each page there (0x7d4fc:
+	// lv1_map_device_dma_region with the flags 0xe000000000000000, Linux's CBE_IOPTE_PP_W | PP_R | M). The table
+	// takes the pages last (0xa967c, CELL_EKRESOURCE when it cannot).
+	s32 lv1_wrapper::give_io_pages(u64 addr, u64 size, u64 page_size)
+	{
+		std::lock_guard lock(io_mutex);
+
+		if (io_mappings.contains(addr))
+		{
+			return CELL_EEXIST;
+		}
+
+		// 0x95794: the page size as lv1 takes it; another one stops lv2 (0x95800)
+		u64 shift = 0;
+
+		switch (page_size)
+		{
+		case 0x1000: shift = 12; break;
+		case 0x10000: shift = 16; break;
+		case 0x100000: shift = 20; break;
+		case 0x1000000: shift = 24; break;
+		default: fmt::throw_exception("lv2: DMA pages of 0x%x bytes; lv2 stops there (0x95800)", page_size);
+		}
+
+		u64 dma = 0;
+
+		if (hcall(hv_allocate_device_dma_region, {info.bus, info.dev, size, shift, 0}, &dma))
+		{
+			return CELL_EABORT;
+		}
+
+		// 0x7d4fc: a size or a page size that is not a multiple of 4 KB is CELL_EALIGN; then one mapping per page,
+		// each page's partition address from its kernel address (0x7014c), which the model's pages have as theirs
+		if ((size | page_size) & 0xfff)
+		{
+			return CELL_EALIGN;
+		}
+
+		for (u64 offset = 0; offset < size; offset += page_size)
+		{
+			const u64 status = hcall(hv_map_device_dma_region, {info.bus, info.dev, addr + offset, dma + offset, page_size, 0xe000000000000000});
+
+			if (status)
+			{
+				// BUSY: the pages mapped so far are unmapped and the call is CELL_EBUSY (0x7d6cc..0x7d748); the region
+				// stays reserved. RESOURCE_SHORTAGE (0x7d7b0) and anything else (lv2 stops) have not been followed.
+				if (status != static_cast<u64>(static_cast<s64>(LV1_BUSY)))
+				{
+					fmt::throw_exception("lv2: lv1_map_device_dma_region(%u, %u, 0x%x, 0x%x) failed (0x%x); not followed (0x7d6c4)", info.bus, info.dev, addr + offset, dma + offset, status);
+				}
+
+				for (u64 done = 0; done < offset; done += page_size)
+				{
+					if (hcall(hv_unmap_device_dma_region, {info.bus, info.dev, dma + done, page_size}))
+					{
+						fmt::throw_exception("lv2: lv1_unmap_device_dma_region failed; lv2 stops there (0x7d7a0)");
+					}
+				}
+
+				return CELL_EBUSY;
+			}
+		}
+
+		io_mappings.emplace(addr, io_mapping{dma, size, page_size});
+		lv2_lv1.notice("Storage device %u: 0x%x bytes of pages at 0x%x mapped for its DMA at I/O address 0x%x", info.dev, size, addr, dma);
+		return 0;
+	}
+
+	// lv2 4.93 0xaa170 (vtable +56): pages given with give_io_pages taken back. CELL_ESRCH when they were not given
+	// (0xa8110); CELL_EBUSY when a command under way (the list at +3312, under the lock at +3392) has its command block
+	// or its data starting before the pages and reaching them (0xaa2fc..0xaa35c). The mappings go (0x7d430:
+	// lv1_unmap_device_dma_region per page), then the I/O addresses (lv1_free_device_dma_region, tried once more after
+	// 0x13bd4(5) when it fails, 0xaa3a8) and the table's entry (0xa9444).
+	s32 lv1_wrapper::take_back_io_pages(u64 addr)
+	{
+		std::lock_guard lock(io_mutex);
+
+		const auto found = io_mappings.find(addr);
+
+		if (found == io_mappings.end())
+		{
+			return CELL_ESRCH;
+		}
+
+		{
+			std::lock_guard requests_lock(mutex);
+
+			for (const auto& [tag, r] : outstanding)
+			{
+				if ((addr >= r.cmd_addr && r.cmd_addr + r.cmd_size > addr) || (r.data_addr && addr >= r.data_addr && r.data_addr + r.data_size > addr))
+				{
+					return CELL_EBUSY;
+				}
+			}
+		}
+
+		const io_mapping m = found->second;
+
+		for (u64 offset = 0; offset < m.size; offset += m.page_size)
+		{
+			if (const u64 status = hcall(hv_unmap_device_dma_region, {info.bus, info.dev, m.dma + offset, m.page_size}))
+			{
+				fmt::throw_exception("lv2: lv1_unmap_device_dma_region(%u, %u, 0x%x) failed (0x%x); lv2 stops there (0x7d4f4)", info.bus, info.dev, m.dma + offset, status);
+			}
+		}
+
+		if (hcall(hv_free_device_dma_region, {info.bus, info.dev, m.dma}))
+		{
+			hcall(hv_free_device_dma_region, {info.bus, info.dev, m.dma});
+		}
+
+		io_mappings.erase(found);
+		lv2_lv1.notice("Storage device %u: pages at 0x%x taken back from its DMA (I/O address 0x%x)", info.dev, addr, m.dma);
+		return 0;
 	}
 
 	// lv2 4.93 0xabf10: the medium poll of a BD drive, request type 3. The command block (+128, 64 bytes) holds a
@@ -1612,29 +1761,59 @@ namespace
 	}
 }
 
+namespace
+{
+	// lv2 4.93 0x279b00: the device by its id without the region (bits 32..39), then the region's record from the
+	// wrapper (vtable +64, 0xab860); null (-5) if either is missing
+	lv1_wrapper* storage_find_region(lv2_storage_manager& m, u64 device_id)
+	{
+		const u64 base = device_id & ~(u64{0xff} << 32);
+		const u32 region = static_cast<u32>(device_id >> 32) & 0xff;
+		const auto found = m.devices.find(base);
+
+		if (found == m.devices.end() || region >= found->second.regions)
+		{
+			return nullptr;
+		}
+
+		lv1_wrapper& w = *found->second.wrapper;
+
+		// 0xab860: a device with +55 (or +54) that is identified while +3513 is still set first reads its capacity
+		// and waits for it (0xab700, a type 8 request with a waiter), which has not been followed
+		const auto& d = w.records[0];
+
+		if ((d.b55 || d.b54) && d.identified && w.flag_3513)
+		{
+			fmt::throw_exception("lv2 storage: device 0x%x is identified before its capacity was read; the read 0xab860 makes then (0xab700) has not been followed", base);
+		}
+
+		return &w;
+	}
+}
+
 u32 lv2_storage_open(u64 device_id, std::shared_ptr<lv2_storage_medium_port>& port)
 {
 	auto& m = g_fxo->get<lv2_storage_manager>();
 	std::unique_lock lock(m.mutex);
 
-	// 0x27d5f4 -> 0x279b00: the device the id names, its region in bits 32..39. PROOF OF CONCEPT: 0x279b00 and
-	// 0x279510 have not been followed past the device and its region; a device not registered answers CELL_ENOENT
-	// (0x27d660) and a region past the device's is refused the same way.
-	const u64 base = device_id & ~(u64{0xff} << 32);
-	const u32 region = static_cast<u32>(device_id >> 32) & 0xff;
-	const auto found = m.devices.find(base);
+	// 0x27d5f4: the device and its region (0x279b00), CELL_ENOENT without them (0x27d660); then the session
+	// (0x279510 -> 0x2824ac), which a region the device has always gets: a session of 464 bytes on the device's list
+	lv1_wrapper* const w_ptr = storage_find_region(m, device_id);
 
-	if (found == m.devices.end() || region >= found->second.regions)
+	if (!w_ptr)
 	{
 		return CELL_ENOENT;
 	}
+
+	const u32 region = static_cast<u32>(device_id >> 32) & 0xff;
+	const auto found = m.devices.find(device_id & ~(u64{0xff} << 32));
 
 	auto p = std::make_shared<lv2_storage_medium_port>();
 	p->device_id = device_id;
 	p->region = region;
 	found->second.handles.push_back(p);
 
-	lv1_wrapper& w = *found->second.wrapper;
+	lv1_wrapper& w = *w_ptr;
 	lock.unlock();
 
 	// 0x278d58 -> 0x2789ac: the handle's callback for class 0 (0x27de40) installed, then the device's state replayed
@@ -1649,16 +1828,91 @@ u32 lv2_storage_open(u64 device_id, std::shared_ptr<lv2_storage_medium_port>& po
 	return 0;
 }
 
+namespace
+{
+	// lv2 4.93 0x2799bc (give) and 0x279888 (take back): the device by its id without the region (bits 32..39), -5
+	// without it, then its wrapper's method +48 or +56
+	s32 storage_give_io_pages(u64 device_id, u64 addr, u64 size, u64 page_size)
+	{
+		auto& m = g_fxo->get<lv2_storage_manager>();
+		lv1_wrapper* w = nullptr;
+		{
+			std::lock_guard lock(m.mutex);
+
+			if (const auto found = m.devices.find(device_id & ~(u64{0xff} << 32)); found != m.devices.end())
+			{
+				w = found->second.wrapper;
+			}
+		}
+
+		return w ? w->give_io_pages(addr, size, page_size) : -5;
+	}
+
+	s32 storage_take_back_io_pages(u64 device_id, u64 addr)
+	{
+		auto& m = g_fxo->get<lv2_storage_manager>();
+		lv1_wrapper* w = nullptr;
+		{
+			std::lock_guard lock(m.mutex);
+
+			if (const auto found = m.devices.find(device_id & ~(u64{0xff} << 32)); found != m.devices.end())
+			{
+				w = found->second.wrapper;
+			}
+		}
+
+		return w ? w->take_back_io_pages(addr) : -5;
+	}
+}
+
 void lv2_storage_close(const std::shared_ptr<lv2_storage_medium_port>& port)
 {
-	// PROOF OF CONCEPT: sys_storage_close (0x27bd88) has not been followed; the handle stops receiving events
+	// The handle's teardown (0x27f734 -> 0x27f504), after sys_storage_close took its id (0x27bd88). The config service
+	// listener of +248 is only added for an object without a session (0x27f85c), which a handle of the model does not
+	// have, so there is none to remove (0x98950).
 	auto& m = g_fxo->get<lv2_storage_manager>();
-	std::lock_guard lock(m.mutex);
+	lv2_storage_medium_port& p = *port;
 
-	for (auto& [id, d] : m.devices)
+	// The device's session of the handle (+16) is closed (0x279300): the device no longer calls the handle back
 	{
-		std::erase(d.handles, port);
+		std::lock_guard lock(m.mutex);
+
+		for (auto& [id, d] : m.devices)
+		{
+			std::erase(d.handles, port);
+		}
 	}
+
+	std::lock_guard lock(p.mutex);
+
+	// Each async configuration (the list at +40): its port disconnected and destroyed (0x13484, 0x134e0), then its io
+	// buffer, if it still exists (0x12410, type 68), no longer held (0x92380) and taken back from the device
+	// (0x279888, see lv2_storage_async_configure)
+	for (const auto& c : p.async_configs)
+	{
+		if (const auto io = idm::get_unlocked<lv2_io_buf>(c.io_buf))
+		{
+			u64 lpar = 0;
+			{
+				std::lock_guard io_lock(io->mutex);
+				io->in_use = false;
+				lpar = io->lpar;
+			}
+
+			storage_take_back_io_pages(p.device_id, lpar);
+		}
+
+		lv2_lv1.notice("lv2 storage: async configuration of io buffer 0x%x for device 0x%x taken down with its handle (port %u)", c.io_buf, p.device_id, c.port_id);
+	}
+
+	p.async_configs.clear();
+	p.async_tags.clear();
+
+	// The medium event port (+160) disconnected and destroyed (0x13484, 0x134e0); the handle's lock (+152) goes with
+	// the object (0x135d4)
+	p.queue.reset();
+	p.made = false;
+	p.kept = false;
 }
 
 u32 lv2_storage_configure_medium_event(lv2_storage_medium_port* port, u32 equeue_id, u32& port_id)
@@ -1758,28 +2012,17 @@ s32 lv2_storage_get_device_info(u64 device_id, lv2_storage_region_info& info)
 	auto& m = g_fxo->get<lv2_storage_manager>();
 	std::unique_lock lock(m.mutex);
 
-	// 0x279b00: the device by its id without the region (bits 32..39), then the region's record from the wrapper
-	// (vtable +64, 0xab860), -5 if either is missing
-	const u64 base = device_id & ~(u64{0xff} << 32);
-	const u32 region = static_cast<u32>(device_id >> 32) & 0xff;
-	const auto found = m.devices.find(base);
+	// 0x279b00
+	lv1_wrapper* const w_ptr = storage_find_region(m, device_id);
 
-	if (found == m.devices.end() || region >= found->second.regions)
+	if (!w_ptr)
 	{
 		return -5;
 	}
 
-	lv1_wrapper& w = *found->second.wrapper;
+	lv1_wrapper& w = *w_ptr;
+	const u32 region = static_cast<u32>(device_id >> 32) & 0xff;
 	lock.unlock();
-
-	// 0xab860: a device with +55 (or +54) that is identified while +3513 is still set first reads its capacity and
-	// waits for it (0xab700, a type 8 request with a waiter), which has not been followed
-	const auto& d = w.records[0];
-
-	if ((d.b55 || d.b54) && d.identified && w.flag_3513)
-	{
-		fmt::throw_exception("lv2 storage: device 0x%x is identified before its capacity was read; the read 0xab860 makes then (0xab700) has not been followed", base);
-	}
 
 	// 0x278204 copies the record under its lock: +16 sectors, +32 block size, then the flags +52, +53, +53, +59,
 	// +57, +58, 0, +60
@@ -1939,7 +2182,8 @@ u32 lv2_storage_async_configure(lv2_storage_medium_port& p, u32 io_buf, u32 eque
 	{
 		// 0x27f0c4: the configuration of the io buffer (+56), under the handle's lock (+152), CELL_ENOENT without
 		// one. Its port is disconnected and destroyed (0x13484, 0x134e0); the io buffer, if it still exists, is no
-		// longer held (0x92380) and is taken back from the device (0x279888); the configuration leaves the list.
+		// longer held (0x92380) and its pages are taken back from the device (0x279888, whose result is not looked
+		// at); the configuration leaves the list.
 		std::lock_guard lock(p.mutex);
 
 		const auto found = std::find_if(p.async_configs.begin(), p.async_configs.end(), [&](const auto& c) { return c.io_buf == io_buf; });
@@ -1951,8 +2195,14 @@ u32 lv2_storage_async_configure(lv2_storage_medium_port& p, u32 io_buf, u32 eque
 
 		if (const auto io = idm::get_unlocked<lv2_io_buf>(io_buf))
 		{
-			std::lock_guard io_lock(io->mutex);
-			io->in_use = false;
+			u64 lpar = 0;
+			{
+				std::lock_guard io_lock(io->mutex);
+				io->in_use = false;
+				lpar = io->lpar;
+			}
+
+			storage_take_back_io_pages(p.device_id, lpar);
 		}
 
 		lv2_lv1.notice("lv2 storage: async configuration of io buffer 0x%x for device 0x%x taken down (port %u)", io_buf, p.device_id, found->port_id);
@@ -1961,7 +2211,8 @@ u32 lv2_storage_async_configure(lv2_storage_medium_port& p, u32 io_buf, u32 eque
 	}
 
 	// 0x27f028: the io buffer (object type 68); 0x9233c refuses one whose pages were not set up (+8, 0x8001000f,
-	// which sys_io_buffer_create never leaves in the model) and marks it held (+128)
+	// which sys_io_buffer_create never leaves in the model), marks it held (+128) and gives the pages' address (+136)
+	// and size (the count +16 times the stride +144)
 	const auto io = idm::get_unlocked<lv2_io_buf>(io_buf);
 
 	if (!io)
@@ -1969,14 +2220,21 @@ u32 lv2_storage_async_configure(lv2_storage_medium_port& p, u32 io_buf, u32 eque
 		return CELL_ESRCH;
 	}
 
+	u64 pages = 0, size = 0, page_size = 0;
 	{
 		std::lock_guard io_lock(io->mutex);
 		io->in_use = true;
+		pages = io->lpar;
+		size = io->block_count * io->stride;
+		page_size = io->page_size;
 	}
 
-	// 0x2799bc gives the pages to the device's record (the handle's +8), CELL_EBUSY when it refuses them.
-	// PROOF OF CONCEPT: 0x2799bc and 0x279888 have not been followed past the device; lv1's storage commands take the
-	// real addresses as they are.
+	// 0x2799bc gives the pages to the device of the handle (+8), CELL_EKRESOURCE when it fails for any reason. From
+	// here a failure takes them back (0x279888) but leaves the io buffer held.
+	if (storage_give_io_pages(p.device_id, pages, size, page_size))
+	{
+		return CELL_EKRESOURCE;
+	}
 
 	// The port (0x13078, name 0), then the event queue (object type 141) it is connected to (0x13558). APPROXIMATION
 	// (lv1.md, "The GameOS on lv1"): what the call returns is the low word of the kernel port object's address, which
@@ -1985,6 +2243,7 @@ u32 lv2_storage_async_configure(lv2_storage_medium_port& p, u32 io_buf, u32 eque
 
 	if (!queue)
 	{
+		storage_take_back_io_pages(p.device_id, pages);
 		return CELL_ESRCH;
 	}
 

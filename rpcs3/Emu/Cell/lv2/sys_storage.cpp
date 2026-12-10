@@ -60,14 +60,15 @@ error_code sys_storage_close(u32 fd)
 {
 	sys_storage.trace("sys_storage_close(fd=0x%x)", fd);
 
+	// lv2 4.93 0x27bd88: the id taken from the process (0x12410 with object type 69, then 0x11288), CELL_ENOENT when
+	// it has none; then the handle is torn down (its first virtual method) and freed
 	if (const auto handle = idm::withdraw<lv2_storage>(fd))
 	{
 		lv2_storage_close(handle->medium);
 		return CELL_OK;
 	}
 
-	// PROOF OF CONCEPT: what lv2's close (0x27bd88) answers for an id it does not have has not been followed
-	return CELL_ESRCH;
+	return CELL_ENOENT;
 }
 
 error_code sys_storage_read(u32 fd, u32 mode, u32 start_sector, u32 num_sectors, vm::ptr<void> bounce_buf, vm::ptr<u32> sectors_read, u64 flags)

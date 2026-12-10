@@ -5669,16 +5669,13 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 	case 54:
 	case 171:
 	case 173:
-	case 175:
-	case 177:
 	case 211:
 	case 213:
 	case 216:
 	case 218:
 	{
 		// What ps2_emu calls to give resources back: lv1_destruct_logical_spe (54, lv1 4.93 0x2fd878), lv1_close_device
-		// (171, 0x306eec), lv1_unmap_device_mmio_region (173, 0x306c10), lv1_free_device_dma_region (175,
-		// 0x306918), lv1_unmap_device_dma_region (177, 0x30660c), lv1_gpu_close (211, 0x20d4b4),
+		// (171, 0x306eec), lv1_unmap_device_mmio_region (173, 0x306c10), lv1_gpu_close (211, 0x20d4b4),
 		// lv1_gpu_device_unmap (213, 0x20d774), lv1_gpu_memory_free (216, 0x20f174) and lv1_gpu_context_free
 		// (218, 0x20fd78). ps2_emu makes them only while it takes itself down (0x3f38, 0x20c54..0x20c80), after
 		// it has asked the system manager to shut the partition down, which ends the emulation first. What lv1
@@ -6494,6 +6491,102 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 		gpr[3] = LV1_SUCCESS;
 		gpr[4] = dma_addr;
 		return;
+	}
+	case 175:
+	{
+		// lv1_free_device_dma_region(bus_id, dev_id, dma_addr) (lv1 4.93 0x306918 -> 0x236e3c): a bus above 4 is an
+		// illegal first argument (0x306a58); the device as for the other DMA calls (0x2363e0, 0x236594); then the
+		// region whose I/O address is dma_addr (the device's method +200, 0x22622c), an illegal third argument when
+		// none starts there (0x22635c). The USB controllers' window (0x236f0c -> 0x23d0f8) and a region that still
+		// has mappings have not been followed.
+		const u64 bus_id = in[3];
+		const u64 dev_id = in[4];
+		const u64 dma_addr = in[5];
+		lv1.notice("lv1_free_device_dma_region(bus_id=%u, dev_id=%u, dma_addr=0x%x)", bus_id, dev_id, dma_addr);
+
+		if (bus_id > 4)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			return;
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_sb_device(lv1s, "lv1_free_device_dma_region", bus_id, dev_id, true))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		if (bus_id == 1 && (dev_id == 1 || dev_id == 2))
+		{
+			fmt::throw_exception("lv1_free_device_dma_region(): a USB controller's window (0x23d0f8) has not been followed");
+		}
+
+		const auto region = lv1s.dma_regions.find({bus_id, dev_id, dma_addr});
+
+		if (region == lv1s.dma_regions.end())
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			return;
+		}
+
+		if (!region->second.mappings.empty())
+		{
+			fmt::throw_exception("lv1_free_device_dma_region(): a region with mappings left (0x%x) has not been followed", dma_addr);
+		}
+
+		lv1s.dma_regions.erase(region);
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 177:
+	{
+		// lv1_unmap_device_dma_region(bus_id, dev_id, dma_addr, size) (lv1 4.93 0x30660c -> 0x236c1c): a bus above
+		// 4 is an illegal first argument (0x30675c); the device as for the other DMA calls (0x2363e0, 0x236594);
+		// then the region's own unmap (0x226478), whose checks have not been followed: the model takes back
+		// exactly what one lv1_map_device_dma_region mapped, and anything else stops here
+		const u64 bus_id = in[3];
+		const u64 dev_id = in[4];
+		const u64 dma_addr = in[5];
+		const u64 size = in[6];
+		lv1.notice("lv1_unmap_device_dma_region(bus_id=%u, dev_id=%u, dma_addr=0x%x, size=0x%x)", bus_id, dev_id, dma_addr, size);
+
+		if (bus_id > 4)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			return;
+		}
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_sb_device(lv1s, "lv1_unmap_device_dma_region", bus_id, dev_id, true))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		auto region = lv1s.dma_regions.upper_bound({bus_id, dev_id, dma_addr});
+
+		if (region != lv1s.dma_regions.begin())
+		{
+			--region;
+			const auto& key = region->first;
+
+			if (std::get<0>(key) == bus_id && std::get<1>(key) == dev_id)
+			{
+				const auto mapping = region->second.mappings.find(dma_addr);
+
+				if (mapping != region->second.mappings.end() && mapping->second.size == size)
+				{
+					region->second.mappings.erase(mapping);
+					gpr[3] = LV1_SUCCESS;
+					return;
+				}
+			}
+		}
+
+		fmt::throw_exception("lv1_unmap_device_dma_region(): an unmapping outside the modelled checks");
 	}
 	case 176:
 	{

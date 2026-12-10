@@ -25,6 +25,7 @@ struct lv2_io_buf
 	const u64 flags; // +40
 
 	u64 stride = 0; // +144
+	u64 page_size = 0; // the page size the flags select (0x92474)
 	u64 size = 0;
 	u64 lpar = 0; // +136, the pages' address as lv1 knows them
 	u32 addr = 0; // +152, the process address of the first block

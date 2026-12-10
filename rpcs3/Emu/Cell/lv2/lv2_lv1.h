@@ -33,7 +33,8 @@ struct lv2_storage_medium_port;
 // callback, which replays the device's state to the handle. Returns 0 or the error (CELL_ENOENT: no such device).
 u32 lv2_storage_open(u64 device_id, std::shared_ptr<lv2_storage_medium_port>& port);
 
-// sys_storage_close's part: the handle's callback goes
+// sys_storage_close's part (0x27f504): the handle's session on its device closed, its async configurations taken
+// down and its medium event port disconnected
 void lv2_storage_close(const std::shared_ptr<lv2_storage_medium_port>& port);
 
 // sys_storage_configure_medium_event's part (0x27f76c): the port of the handle, or of the manager's own object for

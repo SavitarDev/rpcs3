@@ -231,7 +231,11 @@ the first value only (0x1dd14, 0x1dd90).
   and do nothing on a retail console, which has no `sys.dbgcard.dgbe` repository node.
 - `construct_io_irq_outlet` (0x2c0604): interrupt ids up to 0x3f, one outlet per interrupt.
 - `allocate_device_dma_region` (0x306a6c, 0x236f88, 0x23d4c4) and `map_device_dma_region` (0x306770): the
-  argument checks and the six DMA windows of a USB controller follow lv1.
+  argument checks and the six DMA windows of a USB controller follow lv1. `free_device_dma_region` (0x306918 ->
+  0x236e3c) and `unmap_device_dma_region` (0x30660c -> 0x236c1c): the bus and device checks follow lv1; a region
+  is freed by its I/O address (ILLEGAL for the third argument otherwise) and an unmap takes back exactly one
+  mapping. The region's own free (0x22622c) and unmap (0x226478) and a USB controller's window (0x23d0f8) are not
+  followed; anything else stops.
 
 ### The USB controllers' DMA addresses
 
@@ -885,9 +889,9 @@ and descriptors (the Linux PS3 glue):
   table: it stops.
 - `put_iopte` with ioid 0 the partition does not hold, which depends on `sys.pci.share` (see "I/O address
   spaces").
-- **The calls that give resources back** but 117, 119 and 202: `destruct_logical_spe` (54, through a method of
+- **The calls that give resources back** but 117, 119, 175, 177 and 202: `destruct_logical_spe` (54, through a method of
   the logical SPE's class, 0x2fd878 -> 0x2fb018), `close_device` (171), `unmap_device_mmio_region` (173),
-  `free_device_dma_region` (175), `unmap_device_dma_region` (177), `gpu_close` (211), `gpu_device_unmap`
+  `gpu_close` (211), `gpu_device_unmap`
   (213), `gpu_memory_free` (216) and `gpu_context_free` (218). ps2_emu makes them only while it takes itself
   down (0x3f38, 0x20c54..0x20c80), after asking the system manager to shut the partition down, which ends the
   model's emulation first.
@@ -1063,6 +1067,13 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   records each wrapper fills when the device opens (0xa8e1c, by the device's type), the number of devices and of
   their regions, and the region ids from the last device registered. Internal errors go through lv2's table
   (0x27cfe8).
+- `async_configure` gives the io buffer's pages to the device (0x2799bc -> the wrapper's 0xaa3fc): lv1 reserves I/O
+  addresses for them (`allocate_device_dma_region`, the page size of the io buffer) and maps each page there with
+  the flags 0xe000000000000000; taking the configuration down, or closing the handle, takes them back (0xaa170:
+  `unmap_device_dma_region` per page, `free_device_dma_region`), refused while a command under way uses them. The
+  commands themselves still carry the pages' partition addresses (0xab2d0 -> 0x7014c).
+- `sys_storage_close` (601, 0x27bd88) takes the id (CELL_ENOENT without it) and tears the handle down (0x27f504):
+  its session on the device (0x279300), each async configuration's port and io buffer, and its medium event port.
 - `sys_io_buffer_*` (624..627) follow lv2's io buffer (object type 68): blocks rounded up to the alignment, pages
   of the size the flags select, a free list taken in order and a used list. `async_configure` (605) holds an io
   buffer for a handle and makes a port on the event queue; `async_send_device_command` (619) finds the used
@@ -1083,9 +1094,8 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   the config service's thread (`_cfg_cb_exec`) are not modelled; their jobs, requests and callbacks run at once on
   the thread that raised them. The kernel side of the config service is kept apart from `sys_config.cpp`'s
   `lv2_config` (the same lv2 object, 0x974c4), so a `sys_config` listener does not see the storage services.
-  `sys_storage_close` only stops events to the handle. Event 4 of a device stops the emulation (not followed).
-  0x2799bc / 0x279888 (an io buffer's pages given to the device's record and taken back) are not followed, and
-  neither is syscall 876's check of the caller's rights (0x38d8).
+  Event 4 of a device stops the emulation (not followed).
+  Syscall 876's check of the caller's rights (0x38d8) is not followed.
 - APPROXIMATION: the port ids `sys_storage_configure_medium_event` and `async_configure` return are the low word of
   the kernel port object's address on the console; the model numbers its ports from 1. The io buffers' pages
   come from 1 MB regions taken from `lv1_allocate_memory` (64 KB pages) instead of lv2's page allocator (0x60394),
