@@ -1584,8 +1584,11 @@ namespace
 	// its own (0x9ddc0); adding a listener replays every service already registered (0x98e84 -> 0x9788c), and
 	// registering a service reaches every listener that matches. The callbacks get the service's id and data
 	// (0x9bf10, from the event of 0x9bd68: +24 id, +32 data).
-	// PROOF OF CONCEPT: lv2 delivers through the thread "_cfg_cb_exec" (0x9e9c4); here the callback runs at once on
-	// the caller's thread. This is the same lv2 object sys_config.cpp's lv2_config stands for on the user side
+	// A kernel listener's callback runs on the thread "_cfg_cb_exec" (0x9e9c4: priority -100, 8 KB of stack, made
+	// with the object at the first use, 0x9eb80): 0x9ce58 -> 0x9f5e4 puts the event in a table of 32 and sends its
+	// index on the thread's port 1, retrying while the queue is full (17 times, 1 ms apart); the thread takes the
+	// events in order and calls each callback (0x9ff1c, source 1 -> 0x9fbd0). The caller does not wait for it.
+	// This is the same lv2 object sys_config.cpp's lv2_config stands for on the user side
 	// (syscalls 516..525, 0xa0008..): the two are kept apart, so a sys_config listener does not see the services
 	// registered here. Ids with bit 63 (user services) and the object comparison of 0x9de40 are not modelled.
 	struct lv2_config_service_kernel
@@ -1609,6 +1612,76 @@ namespace
 		std::vector<service> services;
 		std::vector<listener> listeners;
 
+		struct cb_exec_context
+		{
+			lv2_config_service_kernel* service;
+
+			void operator()()
+			{
+				service->execute();
+			}
+		};
+
+		std::mutex pending_mutex;
+		std::deque<std::function<void()>> pending; // the table of 0x9f5e4 (+40), in the order the events were sent
+		atomic_t<u32> pending_count{0};
+		std::unique_ptr<named_thread<cb_exec_context>> thread;
+
+		lv2_config_service_kernel() = default;
+		lv2_config_service_kernel(const lv2_config_service_kernel&) = delete;
+		lv2_config_service_kernel& operator=(const lv2_config_service_kernel&) = delete;
+
+		~lv2_config_service_kernel()
+		{
+			thread.reset();
+		}
+
+		// 0x9f5e4: the callback for the thread
+		void post(std::function<void()> call)
+		{
+			{
+				std::lock_guard lock(pending_mutex);
+
+				if (!thread)
+				{
+					thread = std::make_unique<named_thread<cb_exec_context>>("_cfg_cb_exec", cb_exec_context{this});
+				}
+
+				if (pending.size() >= 32)
+				{
+					fmt::throw_exception("lv2: the config service's table of 32 callbacks is full; what lv2 does then (0x9f7a4) has not been followed");
+				}
+
+				pending.push_back(std::move(call));
+			}
+
+			pending_count++;
+			pending_count.notify_one();
+		}
+
+		// 0x9ff1c: the callbacks, one at a time
+		void execute()
+		{
+			while (thread_ctrl::state() != thread_state::aborting)
+			{
+				if (!pending_count)
+				{
+					thread_ctrl::wait_on(pending_count, 0);
+					continue;
+				}
+
+				std::function<void()> call;
+				{
+					std::lock_guard lock(pending_mutex);
+					call = std::move(pending.front());
+					pending.pop_front();
+				}
+
+				call();
+				pending_count--;
+			}
+		}
+
 		static bool matches(const service& s, const listener& l)
 		{
 			return s.id == l.id && s.level >= l.level;
@@ -1631,9 +1704,9 @@ namespace
 				}
 			}
 
-			for (const auto& call : calls)
+			for (auto& call : calls)
 			{
-				call(id, data);
+				post([call = std::move(call), id, data]() { call(id, data); });
 			}
 		}
 
@@ -1656,7 +1729,7 @@ namespace
 
 			for (const auto& s : replay)
 			{
-				l.registered(s.id, s.data);
+				post([call = l.registered, id = s.id, data = s.data]() { call(id, data); });
 			}
 		}
 	};

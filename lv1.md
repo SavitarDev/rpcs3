@@ -1103,8 +1103,11 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   (0x27aacc). The worker starts on the caller's thread (0x284be8) unless a request is under way. When a request
   ends (0x284f3c), the next one starts before the ended one is reported. A handle closed with requests still on
   the scheduler stops the emulation (not followed).
-- PROOF OF CONCEPT: the manager's worker thread (*0x479b10, the medium poller) and the config service's thread
-  (`_cfg_cb_exec`) are not modelled; their jobs and callbacks run at once on the thread that raised them. The kernel side of the config service is kept apart from `sys_config.cpp`'s
+- The config service's callbacks to kernel listeners run on its thread `_cfg_cb_exec` (0x9e9c4). 0x9f5e4 puts
+  each one in a table of 32 and sends its index on the thread's port 1. The thread calls them in order
+  (0x9ff1c); the caller that registered a service or added a listener does not wait for them.
+- PROOF OF CONCEPT: the manager's worker thread (*0x479b10, the medium poller) is not modelled; the model's devices
+  register no wrapper with it. The kernel side of the config service is kept apart from `sys_config.cpp`'s
   `lv2_config` (the same lv2 object, 0x974c4), so a `sys_config` listener does not see the storage services.
   Event 4 of a device stops the emulation (not followed).
 - lv2's checks of a caller's rights are not modelled. They are 0x3560 and 0x3b38: the process's capabilities hold
