@@ -3737,11 +3737,15 @@ error_code sys_fs_mapped_free(ppu_thread&, u32 fd, vm::ptr<void> ptr)
 	return CELL_OK;
 }
 
-error_code sys_fs_truncate2(ppu_thread&, u32 fd, u64 size)
+// Syscall 847 takes a path, not a file descriptor: the VSH calls it on /dev_hdd0/vm/vm0 (0x1e000000 bytes) and on
+// the files of its metadata database under /dev_hdd0/mms/db (0x40010, then 0x80010 bytes as it grows). The file
+// takes the size given, as with sys_fs_truncate. Without the new size the database's next step fails, the VSH
+// writes /dev_hdd0/mms/db.err, and it rebuilds the database at its next start.
+error_code sys_fs_truncate2(ppu_thread& ppu, vm::cptr<char> path, u64 size)
 {
-	sys_fs.todo("sys_fs_truncate2(fd=%d, size=0x%x)", fd, size);
+	sys_fs.warning("sys_fs_truncate2(path=%s, size=0x%llx)", path, size);
 
-	return CELL_OK;
+	return sys_fs_truncate(ppu, path, size);
 }
 
 error_code sys_fs_get_mount_info_size(ppu_thread&, vm::ptr<u64> len)
