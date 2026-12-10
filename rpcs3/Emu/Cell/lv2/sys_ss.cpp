@@ -617,8 +617,8 @@ error_code sys_ss_disc_access_control(u64 pkg_id, u64 a1)
 	// lv2 4.93 0x230b5c: a word of the kernel's (*0x474b40, in .bss, so 0 from lv2's start; nothing else in lv2
 	// reads or writes it). Packet 0x20000 copies its low word out to a1 (4 bytes, 0x80010509 when the copy fails),
 	// 0x20001 stores a1 in it (0x230b48, which always succeeds), any other packet is 0x8001051d.
-	// PROOF OF CONCEPT: the check of the caller's rights to the syscall (0x38d8, 0x80010003 when it has none) is
-	// not modelled.
+	// The check of the caller's rights to the syscall (0x38d8, 0x80010003 when it has none) is not modelled, as
+	// none of lv2's rights checks are (lv1.md, "The GameOS on lv1"): the VSH, the caller seen, passes it.
 	struct disc_access_control
 	{
 		atomic_t<u64> word{0};

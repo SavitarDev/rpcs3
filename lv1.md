@@ -1101,7 +1101,6 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   the thread that raised them. The kernel side of the config service is kept apart from `sys_config.cpp`'s
   `lv2_config` (the same lv2 object, 0x974c4), so a `sys_config` listener does not see the storage services.
   Event 4 of a device stops the emulation (not followed).
-  Syscall 876's check of the caller's rights (0x38d8) is not followed.
 - lv2's checks of a caller's rights are not modelled. They are 0x3560 and 0x3b38: the process's capabilities hold
   a mask. 0x38d8 checks a per-syscall table for a process with a bit at word 3, 0x800000000. The capabilities
   are kept by process id at *0x3e2210 (0x507f4): its authority id, then two sets of four words. Process creation
