@@ -627,6 +627,17 @@ through its table at 0x8003e020 (services above 0x3d go to service 6's handler).
   been determined. The device type, IDPS
   and PS code carry the target id of the License Area setting (`sys_ss.cpp`), the region of the emulated
   console.
+  The parameter also carries vsh's display settings: the halfwords at +0x118 and +0x11a and the bytes at +0x11c
+  and +0x11d (0x1f888..0x1f8b0), which ps2_emu logs as "Vsh Setting HDMI:%d Res:%x RGB:%d" and
+  "upScale:%d smoothing:%d". Res is a set of display modes vsh derives from its HDMI settings
+  (`/setting/display/0/modeid` in the xRegistry). ps2_emu picks its output once, at boot (0x72a78, the display
+  mode switch at 0x49328), and again only on the AV manager's monitor event 0x10000003 (0x49fcc -> 0x49c8c),
+  not when the game changes its video format. With the upscaler off it starts from 480p and takes 576p
+  (CELL_GCM_DISPLAY_576P, video id 6) when Res has bit 0x80 (0x72b14), so an NTSC game's 60 fields a second are
+  then shown at 50. Seen with the emulator's dev_flash2: a modeid of 0x0ff87f7f (vsh's HDMI list offering 576p,
+  greyed, with 720p, 1080i and 1080p) gave Res 0x3fff and 576p; after the XMB's Restore Default Settings and
+  the initial setup's HDMI detection, modeid 0x0ff8707f gave Res 0x3f0f, the upscaler on and 1080p at
+  59.94 Hz. How vsh maps modeid to Res and which of its settings made 576p mandatory has not been followed.
 - Service 9, op 2: service 11 with {2, A, B, 0, C (32 bits), D (64 bits)} (0x8001c188). A and B are the
   operating system and boot failure reason the last partition's destruction left (0 at power-on). D is +0x60 of
   lparmgr's object for the partition, set only for the GameOS class (0x8001e464) and computed as a boot
