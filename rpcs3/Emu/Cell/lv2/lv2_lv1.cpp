@@ -13,6 +13,8 @@
 #include "util/asm.hpp"
 
 #include <bit>
+#include <deque>
+#include <future>
 #include <functional>
 #include <optional>
 #include <span>
@@ -665,6 +667,22 @@ namespace
 		// (0x286d44), which no device of the model has (the BD drive's meddling is 1), so nothing reads it.
 		atomic_t<u32> poll_interval = 0;
 
+		// The device's worker (+192, 0x28484c: at most one manager request under way, +84) and the requests its
+		// scheduler holds (0x282be4: a fifo_disk_scheduler, or a 408-byte elevator when region 0's record has +60
+		// set). A manager request that carries no sectors (+232 0: the commands of the handles, the polling
+		// interval) goes on the scheduler's own list (+48, 0x27ab40), which the worker takes first and in the order
+		// it came (0x27aacc); the elevator only holds reads and writes, which no request of the model is. An entry is
+		// the request's dispatch (0x284cd0) and the handle it is for.
+		struct scheduled_request
+		{
+			std::function<void()> dispatch;
+			const lv2_storage_medium_port* handle = nullptr;
+		};
+
+		std::mutex worker_mutex; // +88 of the worker
+		std::deque<scheduled_request> scheduled;
+		u32 under_way = 0; // +80 of the worker
+
 		// Registration with the storage manager (0x286a94): the manager's object for the device (+64), its kind (+72)
 		// and the device id the manager gave it
 		bool registered = false;
@@ -715,6 +733,10 @@ namespace
 		void send_async_command(u32 cmd, u64 in, u32 inlen, u64 out, u32 outlen, std::shared_ptr<lv2_storage_medium_port> handle, u64 tag);
 		s32 give_io_pages(u64 addr, u64 size, u64 page_size);
 		s32 take_back_io_pages(u64 addr);
+		void schedule(std::function<void()> dispatch, const lv2_storage_medium_port* handle);
+		void start_scheduled();
+		void request_ended();
+		bool has_scheduled(const lv2_storage_medium_port* handle);
 	};
 
 	// The listener and the devices it opened (iosys::storage::lv1_device_event_listener)
@@ -814,8 +836,7 @@ namespace
 	// a request object of type 0 with the manager's request as its context (+64); command 1 whose packet starts
 	// with operation code 0x55 (MODE SELECT(10)) sets +3513 to 1; then 0xab2d0 sends it. lv1 is given the real
 	// addresses of the command block and the data.
-	// PROOF OF CONCEPT: lv2 puts the manager's request on the device's busy queue for its scheduler (0x2806dc), which
-	// hands it to the wrapper; here it goes to the wrapper at once on the caller's thread.
+	// The manager's request reaches it through the device's scheduler (lv1_wrapper::schedule).
 	void lv1_wrapper::send_async_command(u32 cmd, u64 in, u32 inlen, u64 out, u32 outlen, std::shared_ptr<lv2_storage_medium_port> handle, u64 tag)
 	{
 		request r = take_request();
@@ -829,6 +850,55 @@ namespace
 		}
 
 		send_device_command(cmd, in, inlen, out, outlen, std::move(r));
+	}
+
+	// lv2 4.93 0x2806dc -> 0x27af50 (the scheduler's method +32): the request put on the scheduler, under its lock
+	// (+24), then the device's worker started on the caller's thread (0x284be8)
+	void lv1_wrapper::schedule(std::function<void()> dispatch, const lv2_storage_medium_port* handle)
+	{
+		{
+			std::lock_guard lock(worker_mutex);
+			scheduled.push_back({std::move(dispatch), handle});
+		}
+
+		start_scheduled();
+	}
+
+	// lv2 4.93 0x284be8: unless a request is under way already (+80 at +84), the scheduler's next one (0x27adb0) is
+	// put on the worker's list (+104) and dispatched by its type (0x284cd0)
+	void lv1_wrapper::start_scheduled()
+	{
+		std::unique_lock lock(worker_mutex);
+
+		if (under_way >= 1 || scheduled.empty())
+		{
+			return;
+		}
+
+		scheduled_request next = std::move(scheduled.front());
+		scheduled.pop_front();
+		under_way++;
+		lock.unlock();
+
+		next.dispatch();
+	}
+
+	// lv2 4.93 0x284f3c: a request ended. The worker has one fewer under way and, with none left, starts the next one
+	// (0x284be8) before the ended one is reported (0x28418c), which its caller does after this.
+	void lv1_wrapper::request_ended()
+	{
+		{
+			std::lock_guard lock(worker_mutex);
+			under_way--;
+		}
+
+		start_scheduled();
+	}
+
+	bool lv1_wrapper::has_scheduled(const lv2_storage_medium_port* handle)
+	{
+		std::lock_guard lock(worker_mutex);
+		return std::any_of(scheduled.begin(), scheduled.end(), [&](const scheduled_request& r) { return r.handle == handle; });
 	}
 
 	// lv2 4.93 0xaa3fc (vtable +48): pages of lv2's kernel memory given to the device for its DMA. The page size is
@@ -1131,7 +1201,9 @@ namespace
 			{
 			case 0:
 			{
-				// 0xac860: an async command of a handle ends with lv1's status (0x284f3c)
+				// 0xac860: an async command of a handle ends with lv1's status (0x284f3c): the worker starts its
+				// next request, then the handle is told
+				request_ended();
 				storage_async_done(r.handle, r.user_tag, status);
 				r.handle.reset();
 				break;
@@ -1883,6 +1955,11 @@ void lv2_storage_close(const std::shared_ptr<lv2_storage_medium_port>& port)
 	{
 		std::lock_guard lock(m.mutex);
 
+		if (const auto found = m.devices.find(p.device_id & ~(u64{0xff} << 32)); found != m.devices.end() && found->second.wrapper && found->second.wrapper->has_scheduled(&p))
+		{
+			fmt::throw_exception("lv2 storage: handle of device 0x%x closed with requests on its device's scheduler; what lv2 does with them has not been followed", p.device_id);
+		}
+
 		for (auto& [id, d] : m.devices)
 		{
 			std::erase(d.handles, port);
@@ -1924,21 +2001,36 @@ void lv2_storage_close(const std::shared_ptr<lv2_storage_medium_port>& port)
 void lv2_storage_set_medium_polling_interval(lv2_storage_medium_port& p, u32 interval)
 {
 	// 0x279048 with request 6: the device found by the handle's session (0x277eb4), which a handle has from its open
-	// to its close; then 0x2817e8 with code 85 queues request 7 (+200 the interval) to the device's worker and waits
-	// for it (0x2852e8). The worker keeps the interval at the wrapper's +136 and completes the request with 0
-	// (0x284ef0 -> 0x284f3c). The request is carried out in the caller's thread, as the model's other requests are.
+	// to its close; then 0x2817e8 with code 85 puts request 7 (+200 the interval) on the device's scheduler and waits
+	// for it (0x2852e8). Its dispatch keeps the interval at the wrapper's +136 and ends the request with 0 (0x284ef0
+	// -> 0x284f3c).
 	auto& m = g_fxo->get<lv2_storage_manager>();
-	std::lock_guard lock(m.mutex);
+	lv1_wrapper* w = nullptr;
+	{
+		std::lock_guard lock(m.mutex);
 
-	const auto found = m.devices.find(p.device_id & ~(u64{0xff} << 32));
+		if (const auto found = m.devices.find(p.device_id & ~(u64{0xff} << 32)); found != m.devices.end())
+		{
+			w = found->second.wrapper;
+		}
+	}
 
-	if (found == m.devices.end() || !found->second.wrapper)
+	if (!w)
 	{
 		fmt::throw_exception("lv2 storage: polling interval for device 0x%x, which has no session", p.device_id);
 	}
 
-	found->second.wrapper->poll_interval = interval;
-	lv2_lv1.notice("lv2 storage: device 0x%x polls its medium every %u us", found->second.wrapper->device_id, interval);
+	std::promise<void> done;
+
+	w->schedule([w, interval, &done]()
+	{
+		w->poll_interval = interval;
+		lv2_lv1.notice("lv2 storage: device 0x%x polls its medium every %u us", w->device_id, interval);
+		w->request_ended();
+		done.set_value();
+	}, &p);
+
+	done.get_future().wait();
 }
 
 u32 lv2_storage_configure_medium_event(lv2_storage_medium_port* port, u32 equeue_id, u32& port_id)
@@ -2383,7 +2475,12 @@ u32 lv2_storage_async_send_device_command(const std::shared_ptr<lv2_storage_medi
 	}
 
 	lv2_lv1.notice("lv2 storage: async command 0x%x of device 0x%x (tag 0x%x, in 0x%x bytes at 0x%x, out 0x%x bytes at 0x%x)", cmd, p.device_id, tag, inlen, in_real, outlen, out_real);
-	w->send_async_command(cmd, in_real, static_cast<u32>(inlen), out_real, static_cast<u32>(outlen), port, tag);
+	// 0x281634: a request of type 4 for the device's scheduler (0x2806dc)
+	w->schedule([w, cmd, in_real, inlen, out_real, outlen, port, tag]()
+	{
+		w->send_async_command(cmd, in_real, static_cast<u32>(inlen), out_real, static_cast<u32>(outlen), port, tag);
+	}, port.get());
+
 	return 0;
 }
 

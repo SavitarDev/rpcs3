@@ -1096,9 +1096,15 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   has (0) the VSH does not take that path: it registers the disc without the authenticated flag, and the XMB
   shows it as a PlayStation 2 disc when `sys.hw.config` has PlayStation 2 support (syscall 393, explore_plugin
   0xdd9a8).
-- PROOF OF CONCEPT: the manager's worker thread (*0x479b10), its scheduler (the device's busy queue, 0x2806dc) and
-  the config service's thread (`_cfg_cb_exec`) are not modelled; their jobs, requests and callbacks run at once on
-  the thread that raised them. The kernel side of the config service is kept apart from `sys_config.cpp`'s
+- The manager's requests to a device go through the device's scheduler (0x2806dc -> 0x27af50). The scheduler is
+  a fifo_disk_scheduler, or a 408-byte elevator when region 0's record has +60 set (0x282be4). Its worker
+  (0x28484c) has at most one request under way. Requests that carry no sectors (the handles' commands, the
+  polling interval) go on the scheduler's own list (0x27ab40); the worker takes that list first, in order
+  (0x27aacc). The worker starts on the caller's thread (0x284be8) unless a request is under way. When a request
+  ends (0x284f3c), the next one starts before the ended one is reported. A handle closed with requests still on
+  the scheduler stops the emulation (not followed).
+- PROOF OF CONCEPT: the manager's worker thread (*0x479b10, the medium poller) and the config service's thread
+  (`_cfg_cb_exec`) are not modelled; their jobs and callbacks run at once on the thread that raised them. The kernel side of the config service is kept apart from `sys_config.cpp`'s
   `lv2_config` (the same lv2 object, 0x974c4), so a `sys_config` listener does not see the storage services.
   Event 4 of a device stops the emulation (not followed).
 - lv2's checks of a caller's rights are not modelled. They are 0x3560 and 0x3b38: the process's capabilities hold
