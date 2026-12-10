@@ -1871,12 +1871,100 @@ namespace
 		}
 	}
 
-	// lv2 4.93 0x282010 -> 0x282070 -> 0x281eb0: an event of a registered device to the handles opened on its region
-	// 0 (the wrapper's events carry flag 0), event 3 also kept as the device's profile (+392). PROOF OF CONCEPT: lv2
-	// queues events 3, 4, 7, 8 and 9 as a job for its storage worker thread (*0x479b10, job queue at +64), which runs
-	// them in order; here the job runs at once on the device's interrupt thread. Event 4's own work in 0x282070
-	// (0x282198, per slot) has not been followed.
+	// lv2 4.93's storage daemon (*0x479b10, built by 0x27a10c): the thread "_storage_daemon" (8 KB of stack, 0x27a7d0)
+	// waiting on its event queue (+56, 10 events deep, 0x279f58) for the events sent on its port (+64, name 0). The
+	// wait has a timeout only while wrappers are registered with it for medium polling (+52, see
+	// lv1_wrapper::poll_interval), which no device of the model is, so it waits for events alone. Events 3, 4, 7, 8
+	// and 9 of a device (0x282010) are run in order: the device found by its id, then 0x282070.
+	struct lv2_storage_daemon
+	{
+		struct daemon_context
+		{
+			lv2_storage_daemon* daemon;
+
+			void operator()()
+			{
+				daemon->run();
+			}
+		};
+
+		std::mutex mutex;
+		std::deque<std::function<void()>> events;
+		atomic_t<u32> count{0};
+		std::unique_ptr<named_thread<daemon_context>> thread;
+
+		lv2_storage_daemon() = default;
+		lv2_storage_daemon(const lv2_storage_daemon&) = delete;
+		lv2_storage_daemon& operator=(const lv2_storage_daemon&) = delete;
+
+		~lv2_storage_daemon()
+		{
+			thread.reset();
+		}
+
+		void post(std::function<void()> event)
+		{
+			{
+				std::lock_guard lock(mutex);
+
+				if (!thread)
+				{
+					thread = std::make_unique<named_thread<daemon_context>>("_storage_daemon", daemon_context{this});
+				}
+
+				if (events.size() >= 10)
+				{
+					fmt::throw_exception("lv2 storage: the daemon's queue of 10 events is full; what the sender does then (0x282010) has not been followed");
+				}
+
+				events.push_back(std::move(event));
+			}
+
+			count++;
+			count.notify_one();
+		}
+
+		void run()
+		{
+			while (thread_ctrl::state() != thread_state::aborting)
+			{
+				if (!count)
+				{
+					thread_ctrl::wait_on(count, 0);
+					continue;
+				}
+
+				std::function<void()> event;
+				{
+					std::lock_guard lock(mutex);
+					event = std::move(events.front());
+					events.pop_front();
+				}
+
+				count--;
+				event();
+			}
+		}
+	};
+
+	void storage_manager_event_run(lv1_wrapper& w, u32 event, u32 data);
+
+	// lv2 4.93 0x282010: an event of a registered device, the wrapper's flag 0 with it. Events 3, 4, 7, 8 and 9 go to
+	// the storage daemon; any other is run at once (0x281eb0).
 	void storage_manager_event(lv1_wrapper& w, u32 event, u32 data)
+	{
+		if (event == 3 || event == 4 || event == 7 || event == 8 || event == 9)
+		{
+			g_fxo->get<lv2_storage_daemon>().post([&w, event, data]() { storage_manager_event_run(w, event, data); });
+			return;
+		}
+
+		storage_manager_event_run(w, event, data);
+	}
+
+	// lv2 4.93 0x282070 -> 0x281eb0: the event to the handles opened on the device's region 0, event 3 also kept as
+	// the device's profile (+392). Event 4's own work in 0x282070 (0x282198, per slot) has not been followed.
+	void storage_manager_event_run(lv1_wrapper& w, u32 event, u32 data)
 	{
 		if (event == 4)
 		{
