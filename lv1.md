@@ -1102,6 +1102,21 @@ lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage
   `lv2_config` (the same lv2 object, 0x974c4), so a `sys_config` listener does not see the storage services.
   Event 4 of a device stops the emulation (not followed).
   Syscall 876's check of the caller's rights (0x38d8) is not followed.
+- lv2's checks of a caller's rights are not modelled. They are 0x3560 and 0x3b38: the process's capabilities hold
+  a mask. 0x38d8 checks a per-syscall table for a process with a bit at word 3, 0x800000000. The capabilities
+  are kept by process id at *0x3e2210 (0x507f4): its authority id, then two sets of four words. Process creation
+  adds them (0x26b770, from the process's +816..+888). The SELF loader fills those fields with what the SPU's
+  loader gives back (0x5004 -> 0x4bb8 -> 0x6d38); how they come from the SELF's headers has not been followed.
+  The callers seen are the VSH and its plugins, which pass: `sys_sm_get_hw_config`, 876, and
+  `sys_dbg_finalize_ppu_exception_handler` (945). The VSH waits for its exception handler thread, which only
+  945's event stops, before it reboots.
+- `sys_dbg_initialize_ppu_exception_handler` (944, 0x8e5cc) keeps the event queue at the process's +592. It
+  connects two kernel ports to the queue, 0x8000111100000001 (+600) and 0x8000111100000002 (+608). It fails with
+  CELL_LV2DBG_ERROR_DEHANDLERALREADYREGISTERED when they are already there.
+  `sys_dbg_finalize_ppu_exception_handler` (945, 0x8e7f4 -> 0x920c0) takes the same queue
+  (CELL_LV2DBG_ERROR_DEINVALIDHANDLER for another). Port 1 sends it (-1, 0, 0), and then both ports go. Port 2
+  carries the exceptions of the process's threads (0x3d190); the emulator stops on a PPU thread's exception
+  instead.
 - APPROXIMATION: the port ids `sys_storage_configure_medium_event` and `async_configure` return are the low word of
   the kernel port object's address on the console; the model numbers its ports from 1. The io buffers' pages
   come from 1 MB regions taken from `lv1_allocate_memory` (64 KB pages) instead of lv2's page allocator (0x60394),
