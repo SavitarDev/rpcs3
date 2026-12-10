@@ -125,6 +125,7 @@ static void uns_func_(ppu_thread& ppu, ppu_opcode_t, be_t<u32>* this_op, ppu_int
 // Bind Syscall
 #define BIND_SYSC(func) {BIND_FUNC(func), #func}
 #define NULL_FUNC(name) {null_func_, #name}
+#define UNS_FUNC(name) {uns_func_, #name}
 
 constexpr std::pair<ppu_intrp_func_t, std::string_view> null_func{null_func_, ""};
 constexpr std::pair<ppu_intrp_func_t, std::string_view> uns_func{uns_func_, ""};
@@ -464,7 +465,7 @@ const std::array<std::pair<ppu_intrp_func_t, std::string_view>, 1024> g_ppu_sysc
 	NULL_FUNC(sys_sm_request_error_log),                    //390 (0x186)  ROOT
 	NULL_FUNC(sys_sm_request_be_count),                     //391 (0x187)  ROOT
 	BIND_SYSC(sys_sm_ring_buzzer),                          //392 (0x188)  ROOT
-	NULL_FUNC(sys_sm_get_hw_config),                        //393 (0x189)  ROOT
+	BIND_SYSC(sys_sm_get_hw_config),                        //393 (0x189)  ROOT
 	NULL_FUNC(sys_sm_request_scversion),                    //394 (0x18A)  ROOT
 	NULL_FUNC(sys_sm_request_system_event_log),             //395 (0x18B)  PM
 	NULL_FUNC(sys_sm_set_rtc_alarm),                        //396 (0x18C)  ROOT
@@ -843,7 +844,7 @@ const std::array<std::pair<ppu_intrp_func_t, std::string_view>, 1024> g_ppu_sysc
 	BIND_SYSC(sys_ss_get_cache_of_product_mode),            //873 (0x369)
 	BIND_SYSC(sys_ss_get_cache_of_flash_ext_flag),          //874 (0x36A)
 	BIND_SYSC(sys_ss_get_boot_device),                      //875 (0x36B)
-	NULL_FUNC(sys_ss_disc_access_control),                  //876 (0x36C)
+	BIND_SYSC(sys_ss_disc_access_control),                  //876 (0x36C)
 	null_func, //BIND_SYSC(sys_ss_~utoken_if),              //877 (0x36D)  ROOT
 	NULL_FUNC(sys_ss_ad_sign),                              //878 (0x36E)
 	NULL_FUNC(sys_ss_media_id),                             //879 (0x36F)
@@ -909,8 +910,12 @@ const std::array<std::pair<ppu_intrp_func_t, std::string_view>, 1024> g_ppu_sysc
 	NULL_FUNC(sys_dbg_get_lwmutex_information),             //941 (0x3AD)
 	NULL_FUNC(sys_dbg_get_event_queue_list),                //942 (0x3AE)
 	NULL_FUNC(sys_dbg_get_event_queue_information),         //943 (0x3AF)
-	NULL_FUNC(sys_dbg_initialize_ppu_exception_handler),    //944 (0x3B0)
-	NULL_FUNC(sys_dbg_finalize_ppu_exception_handler),      //945 (0x3B1)  DBG
+	// PROOF OF CONCEPT: answered with ENOSYS, which lv2 4.93 does not do. Its table (0x8000000000363be0) gives both
+	// a handler (944 0x8e5cc: an event queue, type 141, attached to the process; 945 0x8e7f4), not the ENOSYS stub
+	// (0x26d2a0). The VSH tries 944 and on success starts a handler thread that only stops for an event nothing
+	// sends here, and joins it before rebooting (vsh 0x605988, 0x605d88): what 945 and lv2 send it is not modelled
+	UNS_FUNC(sys_dbg_initialize_ppu_exception_handler),     //944 (0x3B0)  DBG
+	UNS_FUNC(sys_dbg_finalize_ppu_exception_handler),       //945 (0x3B1)  DBG
 	NULL_FUNC(sys_dbg_get_semaphore_list),                  //946 (0x3B2)
 	NULL_FUNC(sys_dbg_get_semaphore_information),           //947 (0x3B3)
 	NULL_FUNC(sys_dbg_get_kernel_thread_list),              //948 (0x3B4)

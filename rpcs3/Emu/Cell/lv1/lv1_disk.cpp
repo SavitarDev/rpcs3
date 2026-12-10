@@ -277,6 +277,33 @@ lv1_result lv1_disk_request(u64 laid, u64 region_id, u64 start_sector, u64 secto
 	return LV1_SUCCESS;
 }
 
+u64 lv1_disk_sectors()
+{
+	auto& disk = g_fxo->get<disk_state>();
+	std::lock_guard lock(disk.mutex);
+	disk.probe();
+	return disk.sectors;
+}
+
+std::vector<lv1_storage_region> lv1_disk_visible_regions()
+{
+	auto& disk = g_fxo->get<disk_state>();
+	std::lock_guard lock(disk.mutex);
+	disk.probe();
+
+	std::vector<lv1_storage_region> result;
+
+	for (const region& r : disk.regions)
+	{
+		if (r.visible())
+		{
+			result.push_back({r.start, r.size, false});
+		}
+	}
+
+	return result;
+}
+
 u64 lv1_disk_table_word()
 {
 	auto& disk = g_fxo->get<disk_state>();

@@ -122,6 +122,10 @@ class Emulator final
 	bool m_force_boot = false;
 
 	bool m_continuous_mode = false;
+
+	// Set while lv1 swaps the partition (SwapPartition): the run's stop and boot are not the console's power-off
+	// and power-on
+	bool m_partition_swap = false;
 	bool m_has_gui = true;
 	bool m_headless = false;
 	bool m_add_database_config = false;
@@ -410,6 +414,10 @@ public:
 	void GracefulShutdown(bool allow_autoexit = true, bool async_op = false, bool savestate = false, bool continuous_mode = false);
 	void Kill(bool allow_autoexit = true, bool savestate = false, savestate_stage* stage = nullptr);
 	game_boot_result Restart(bool graceful = true, bool reset_path = true);
+
+	// lv1 destroys the running partition and boots the operating system image in the next one: the guest's memory,
+	// threads and objects are made again, while lv1 and the console go on (no power-off, no stop of the run)
+	void SwapPartition(const std::string& image);
 	bool Quit(bool force_quit);
 	static void CleanUp();
 

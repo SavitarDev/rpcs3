@@ -202,6 +202,7 @@ bool lv1_load_guest_os(const ppu_exec_object& elf, const std::string& path)
 
 	// The address space of the partition is the emulator's 4 GB view: nothing of lv2 runs, only the
 	// containers the emulator's own global objects expect are brought up, as ppu_load_exec() does.
+	lv1_set_ps2_partition();
 	ensure(g_fxo->init<id_manager::id_map<lv2_memory_container>>());
 	ensure(g_fxo->init<lv2_memory_container>(lv1_guest_region0_size));
 

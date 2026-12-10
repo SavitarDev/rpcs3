@@ -3,9 +3,11 @@
 
 #include "sys_process.h"
 #include "Emu/IdManager.h"
+#include "Emu/Memory/vm.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/system_config.h"
+#include "Emu/Cell/Modules/cellSysutil.h"
 #include "util/sysinfo.hpp"
 
 #include <charconv>
@@ -230,12 +232,31 @@ error_code sys_ss_appliance_info_manager(u32 code, vm::ptr<u8> buffer)
 	if (!buffer)
 		return CELL_EFAULT;
 
+	// The console's target id (psdevwiki, Target ID), the region it was sold for: a property of each console that the
+	// device type, the IDPS and the PS code all carry. The emulated console is the one of the License Area setting.
+	// ps2_emu takes it from the PS code (through the XMB's inter-lpar parameter) as the region of the PS2 BIOS, so it
+	// decides between the NTSC and the PAL BIOS (ps2_emu 0x1fa34).
+	const auto target_id = []() -> u8
+	{
+		switch (const CellSysutilLicenseArea area = g_cfg.sys.license_area)
+		{
+		case CELL_SYSUTIL_LICENSE_AREA_J: return 0x83; // Japan
+		case CELL_SYSUTIL_LICENSE_AREA_A: return 0x84; // USA
+		case CELL_SYSUTIL_LICENSE_AREA_E: return 0x85; // Europe
+		case CELL_SYSUTIL_LICENSE_AREA_H: return 0x8e; // Hong Kong
+		case CELL_SYSUTIL_LICENSE_AREA_K: return 0x86; // Korea
+		case CELL_SYSUTIL_LICENSE_AREA_C: return 0x8d; // China
+		default: fmt::throw_exception("sys_ss_appliance_info_manager(): the License Area %s is the region of no console", area);
+		}
+	};
+
 	switch (code)
 	{
 	case 0x19002:
 	{
 		// AIM_get_device_type
-		constexpr u8 product_code[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x89 };
+		u8 product_code[] = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
+		product_code[15] = target_id();
 		std::memcpy(buffer.get_ptr(), product_code, 16);
 		if (g_cfg.core.debug_console_mode)
 			buffer[15] = 0x81; // DECR
@@ -244,7 +265,8 @@ error_code sys_ss_appliance_info_manager(u32 code, vm::ptr<u8> buffer)
 	case 0x19003:
 	{
 		// AIM_get_device_id
-		constexpr u8 idps[] = { 0x00, 0x00, 0x00, 0x01, 0x00, 0x89, 0x00, 0x0B, 0x14, 0x00, 0xEF, 0xDD, 0xCA, 0x25, 0x52, 0x66 };
+		u8 idps[] = { 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0B, 0x14, 0x00, 0xEF, 0xDD, 0xCA, 0x25, 0x52, 0x66 };
+		idps[5] = target_id();
 		std::memcpy(buffer.get_ptr(), idps, 16);
 		if (g_cfg.core.debug_console_mode)
 		{
@@ -256,7 +278,8 @@ error_code sys_ss_appliance_info_manager(u32 code, vm::ptr<u8> buffer)
 	case 0x19004:
 	{
 		// AIM_get_ps_code
-		constexpr u8 pscode[] = { 0x00, 0x01, 0x00, 0x85, 0x00, 0x07, 0x00, 0x04 };
+		u8 pscode[] = { 0x00, 0x01, 0x00, 0x00, 0x00, 0x07, 0x00, 0x04 };
+		pscode[3] = target_id();
 		std::memcpy(buffer.get_ptr(), pscode, 8);
 		break;
 	}
@@ -585,4 +608,46 @@ error_code sys_ss_individual_info_manager(u64 pkg_id, u64 a2, vm::ptr<u64> out_s
 	}
 
 	return CELL_OK;
+}
+
+error_code sys_ss_disc_access_control(u64 pkg_id, u64 a1)
+{
+	sys_ss.warning("sys_ss_disc_access_control(pkg=0x%llx, a1=0x%llx)", pkg_id, a1);
+
+	// lv2 4.93 0x230b5c: a word of the kernel's (*0x474b40, in .bss, so 0 from lv2's start; nothing else in lv2
+	// reads or writes it). Packet 0x20000 copies its low word out to a1 (4 bytes, 0x80010509 when the copy fails),
+	// 0x20001 stores a1 in it (0x230b48, which always succeeds), any other packet is 0x8001051d.
+	// PROOF OF CONCEPT: the check of the caller's rights to the syscall (0x38d8, 0x80010003 when it has none) is
+	// not modelled.
+	struct disc_access_control
+	{
+		atomic_t<u64> word{0};
+	};
+
+	auto& s_disc_access_control = g_fxo->get<disc_access_control>().word;
+
+	switch (pkg_id)
+	{
+	case 0x20000:
+	{
+		const vm::ptr<u32> out = vm::cast(a1);
+
+		if (!vm::check_addr(out.addr(), vm::page_writable, 4))
+		{
+			return error_code{0x80010509};
+		}
+
+		*out = static_cast<u32>(s_disc_access_control.load());
+		return CELL_OK;
+	}
+	case 0x20001:
+	{
+		s_disc_access_control = a1;
+		return CELL_OK;
+	}
+	default:
+	{
+		return error_code{0x8001051d};
+	}
+	}
 }

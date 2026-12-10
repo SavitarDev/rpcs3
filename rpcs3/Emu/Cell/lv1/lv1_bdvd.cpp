@@ -436,13 +436,153 @@ namespace
 			disc.read(lba, count, data);
 			return 0;
 		}
-		case 0x46: // GET CONFIGURATION: the feature header with the current profile, a PlayStation 2 DVD (0xff61)
+		case 0x46: // GET CONFIGURATION
 		{
+			// The feature header (MMC-5, GET CONFIGURATION): the data length after its own field, then the current profile,
+			// Sony's 0xff61 for a PlayStation 2 DVD (see the host drive below). lv1's command 0x11 runs the command
+			// with RT 0 into 8 bytes and returns the profile (0x26235c -> 0x2685fc, completion 0x25ee80).
+			const u8 request_type = packet[1] & 3;
+			const u16 feature = packet[2] << 8 | packet[3];
+			const u32 allocation = packet[7] << 8 | packet[8];
+
+			// Feature 0xff40, a feature of the PS3's drive in the vendor range, asked alone (RT 1 or 2): the VSH
+			// asks for it when it classifies a medium (vsh.elf 0x51f8f4) and takes the medium as a PlayStation disc
+			// only when the answer holds a descriptor of code 0xff40, additional length 4, data bytes 1 and 3 set
+			// to 1 (0x51f9ec..0x51fa28); without it the medium is refused.
+			// DERIVED WITH PUBLIC FACTS: the descriptor is the one the VSH accepts (SavitarDev/rpcs3 disc-stuff,
+			// sys_storage); its version and persistent bits and data bytes 0 and 2, which the VSH does not read,
+			// are given 0, and the feature is reported current.
+			const bool playstation_feature = (request_type == 1 || request_type == 2) && feature == 0xff40;
+
+			// APPROXIMATION (lv1.md, "Approximations"): RT 0 and RT 1 ask for every feature (RT 1 the current ones)
+			// from the one named on, and the PS3 drive's feature list has not been determined: the header alone is
+			// answered, as if the drive had none. ps2_emu asks RT 0 from feature 0 into 0xffff bytes and reads the
+			// profile (0x245b8).
+			if (request_type != 2 && !playstation_feature && allocation > 8)
+			{
+				bdvd_log.trace("GET CONFIGURATION %s: the header alone", describe(packet));
+			}
+
 			if (to_host && size >= 8)
 			{
-				data[3] = 4;
-				data[6] = 0xff;
-				data[7] = 0x61;
+				u8 reply[16]{0, 0, 0, 4, 0, 0, 0xff, 0x61};
+
+				if (playstation_feature)
+				{
+					reply[3] = 12;
+					reply[8] = 0xff;
+					reply[9] = 0x40;
+					reply[10] = 0x01; // current
+					reply[11] = 4;
+					reply[13] = 1;
+					reply[15] = 1;
+				}
+
+				std::memcpy(data, reply, std::min<u32>({size, allocation, playstation_feature ? 16u : 8u}));
+			}
+
+			return 0;
+		}
+		case 0x43: // READ TOC/PMA/ATIP
+		{
+			// Format 0, the table of contents (MMC-5, READ TOC/PMA/ATIP): the TOC data length (the bytes after it), the
+			// first and last track, then a descriptor per track and one for the lead-out (track 0xaa), each with
+			// ADR 1 and control 4 (a data track) and the track's start, an address (byte 1 bit 1 clear) or minutes,
+			// seconds and frames (set). A DVD read-only disc has one data track from address 0 (MMC-5,
+			// the fabricated TOC of a DVD). The VSH reads it when it classifies a medium (vsh.elf 0x52030c,
+			// 0x520578: the data bit of a descriptor's control).
+			const bool msf = packet[1] & 0x02;
+			const u8 format = packet[2] & 0xf;
+			const u32 allocation = packet[7] << 8 | packet[8];
+
+			if (format != 0 || (packet[6] > 1 && packet[6] != 0xaa))
+			{
+				fmt::throw_exception("BD drive: %s is not implemented", describe(packet));
+			}
+
+			// An address as MSF (MMC-5: the address plus 150 frames, 75 a second)
+			const auto address = [msf](u32 lba) -> u32
+			{
+				if (!msf)
+				{
+					return lba;
+				}
+
+				const u32 frames = lba + 150;
+				return (frames / (75 * 60)) << 16 | (frames / 75 % 60) << 8 | frames % 75;
+			};
+
+			// From the track byte 6 names on: track 1 and the lead-out, or the lead-out alone
+			std::vector<u8> reply{0, 0, 1, 1};
+
+			for (const auto& [track, start] : {std::pair<u8, u32>{1, 0}, {0xaa, static_cast<u32>(sectors)}})
+			{
+				if (track == 1 && packet[6] == 0xaa)
+				{
+					continue;
+				}
+
+				const usz at = reply.size();
+				reply.resize(at + 8);
+				reply[at + 1] = 0x14;
+				reply[at + 2] = track;
+				write_to_ptr_unsafe<be_t<u32>>(reply.data(), at + 4, address(start));
+			}
+
+			write_to_ptr_unsafe<be_t<u16>>(reply.data(), 0, static_cast<u16>(reply.size() - 2));
+
+			if (to_host && data)
+			{
+				std::memcpy(data, reply.data(), std::min<u32>({size, allocation, static_cast<u32>(reply.size())}));
+			}
+
+			return 0;
+		}
+		case 0x51: // READ DISC INFORMATION
+		{
+			// Data type 0, the standard disc information (MMC-5, READ DISC INFORMATION): its length after its own field (32),
+			// not erasable, the last session and the disc complete (byte 2 = 0x0e), track 1 the first, one
+			// session whose first and last track are 1, unrestricted use (URU, byte 7 bit 5), disc type 0 (the
+			// field is for CD media, 0 otherwise). A read-only disc, as a PlayStation 2 DVD is pressed.
+			// PROOF OF CONCEPT: the last session's lead-in start and the last possible lead-out start (bytes
+			// 16..23), which MMC gives for recordable media, are left 0; what the PS3's drive answers there for a
+			// read-only DVD has not been determined.
+			const u32 allocation = packet[7] << 8 | packet[8];
+
+			if (packet[1] & 7)
+			{
+				fmt::throw_exception("BD drive: %s is not implemented", describe(packet));
+			}
+
+			if (to_host && data)
+			{
+				u8 reply[34]{0, 32, 0x0e, 1, 1, 1, 1, 0x20};
+				std::memcpy(data, reply, std::min<u32>({size, allocation, static_cast<u32>(sizeof(reply))}));
+			}
+
+			return 0;
+		}
+		case 0xa4: // REPORT KEY
+		{
+			// Key class 0xe0 (byte 7, the vendor range), key format 3 (byte 10 bits 0..5), 8 bytes: the drive's
+			// disc policy, in byte 7 of the answer. The Storage Manager (lv1 process 4) reads it the same way
+			// (0x80025060, 8 bytes, byte 7) and checks it against what each service requires (0x8001e96c, "policy
+			// not match condition"): 0 for a disc change (packet 0x5007 service 0x43, 0x8001fd94), 2 for a PS3 disc
+			// insert (0x5007 service 0x53), 3 for a PS2 disc insert (0x5004 service 0x52, 0x80020ac0). The policy
+			// only moves from 0 when the Storage Manager authenticates a disc through the drive's secure channel
+			// (sv_iso_spu_module, "HW: not ps3 disc, set policy" at 0x800200c0), which no service has done for a
+			// medium the VSH has just been told about. The VSH reads it when it classifies a medium (vsh.elf
+			// 0x507650, from 0x500ea4): with a PS2 disc's profile (0xff60 / 0xff61) and a policy of 2 or 3 it asks
+			// syscall 876 for the disc access control (0x501258), which nothing in the 4.93 firmware sets, so a
+			// freshly inserted PS2 disc answers 0. The answer's other bytes, which neither reads, are given 0.
+			if (packet[7] != 0xe0 || (packet[10] & 0x3f) != 3)
+			{
+				fmt::throw_exception("BD drive: %s is not implemented", describe(packet));
+			}
+
+			if (to_host && size >= 8)
+			{
+				data[7] = 0;
 			}
 
 			return 0;
@@ -470,6 +610,19 @@ namespace
 			// Format 0, the physical format information (MMC-5 6.22.3.2.1) of the layer packet byte 6 names. ps2_emu
 			// asks for layer 0 (0x24ea0..0x24ee0), takes the number of layers from byte 6 and the data area from
 			// bytes 8..15 (0x24ef8..0x24f68) and passes the 17 bytes from byte 4 on to the PlayStation 2 side.
+			// The structures of BD media (media type 1, byte 1 bits 0..3) a DVD does not have: ILLEGAL REQUEST,
+			// INCOMPATIBLE MEDIUM INSTALLED (MMC-5 Table F.1). The VSH asks for them first and goes on with a
+			// medium that refuses them as not a Blu-ray disc.
+			if ((packet[1] & 0xf) == 1)
+			{
+				return lv1_atapi_check_condition(0x05, 0x30, 0x00);
+			}
+
+			if ((packet[1] & 0xf) != 0)
+			{
+				fmt::throw_exception("BD drive: %s is not implemented", describe(packet));
+			}
+
 			if (packet[7] != 0 || packet[6] > (disc.layer1_start() ? 1 : 0))
 			{
 				return lv1_atapi_check_condition(0x05, 0x24, 0x00);

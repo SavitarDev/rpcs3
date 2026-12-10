@@ -22,6 +22,7 @@
 #include "Emu/Cell/lv2/sys_memory.h"
 #include "Emu/Cell/lv2/sys_mmapper.h"
 #include "Emu/Cell/lv2/sys_overlay.h"
+#include "Emu/Cell/lv2/lv2_lv1.h"
 
 #include "Emu/Cell/Modules/StaticHLE.h"
 
@@ -2746,6 +2747,9 @@ bool ppu_load_exec(const ppu_exec_object& elf, bool virtual_load, const std::str
 
 		void init_fxo_for_exec(utils::serial* ar, bool full);
 		init_fxo_for_exec(ar, false);
+
+		// The kernel's start on lv1, which comes before the process it loads
+		lv2_lv1_boot();
 
 		if (!ar && !Emu.IsVsh())
 		{

@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "util/types.hpp"
 #include "lv1.h"
 
@@ -26,6 +28,12 @@
 // The request of lv1_storage_read (write = false) or lv1_storage_write on the disk for a partition with that
 // LAID: lv1's status, and with LV1_SUCCESS the first sector of the device the request names
 lv1_result lv1_disk_request(u64 laid, u64 region_id, u64 start_sector, u64 sector_count, u64 flags, bool write, u64& device_sector);
+
+// The disk as lv1 registers it on bus 4 of the repository: its sectors, and the regions a partition may see in
+// the order the region probe gives them ids (0x25b16c). The model's table is read in the clear, so none is
+// enciphered.
+u64 lv1_disk_sectors();
+std::vector<lv1_storage_region> lv1_disk_visible_regions();
 
 // The word at +0x28 of the region table lv1 keeps with the device ([[dev + 0x90] + 0x930]): 0 without a table
 u64 lv1_disk_table_word();

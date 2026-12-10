@@ -1,9 +1,12 @@
 #pragma once
 
+#include <array>
+#include <initializer_list>
 #include <optional>
 #include <span>
 
 #include "util/types.hpp"
+#include "util/atomic.hpp"
 #include "Loader/ELF.h"
 
 class ppu_thread;
@@ -40,6 +43,16 @@ enum lv1_result : s64
 	LV1_INTERNAL_ERROR = -32768,
 };
 
+// A region of a storage device as lv1 4.93 keeps it (0x25d5ec): its first sector and its size in the device's
+// sectors, and whether lv1 read the table that gives it enciphered (+81: the table's state was 2 when the region
+// was made, 0x25b920 -> 0x25bbc4)
+struct lv1_storage_region
+{
+	u64 start;
+	u64 size;
+	bool crypto;
+};
+
 // The memory a PlayStation 2 emulator partition has from logical partition address 0: 1 << 0x1a bytes. The
 // PS2_LPAR entry of default.spp gives that log2 size at +0x148 (0x18 for GameOS, the 16 MB of its
 // bi.pu.1.rm_size), and the System Manager allocates it with flag 8 right after constructing the partition,
@@ -58,6 +71,11 @@ bool lv1_load_guest_os(const ppu_exec_object& elf, const std::string& path);
 
 // The hypervisor call instruction (sc with LEV=1) executed by a guest operating system thread
 void lv1_hypercall(ppu_thread& ppu);
+
+// A hypervisor call of the GameOS kernel. RPCS3's lv2 stands for the kernel lv1 runs in the GameOS partition: where
+// that kernel executes sc 1, lv2 calls this with the call number (r11) and the arguments (r3 onwards), and gets r3
+// to r10 back as lv1 leaves them.
+std::array<u64, 8> lv1_gameos_hypercall(u64 code, std::initializer_list<u64> args);
 
 // The timebase the partition's threads read. The console's counts at 79.8 MHz: the repository gives that
 // frequency as be.0.tb_clk (0x4c1a6c0, psdevwiki Repository_Nodes; a fortieth of the 3.192 GHz of be.0.nclk),
@@ -92,9 +110,20 @@ std::optional<u32> lv1_memory_address(u64 lpar_addr);
 // Whether the emulated system is a partition lv1 runs a guest operating system in (lv1_load_guest_os)
 bool lv1_guest_running();
 
-// What the GameOS hands to the next partition through lparmgr, the "inter-lpar parameter" (sys_sm_shutdown's
-// parameter): lparmgr keeps it and gives it to the partition that asks for it on its system manager port
-void lv1_set_inter_lpar_parameter(std::span<const u8> parameter);
+// lv1 makes the partition of the GameOS, whose kernel RPCS3's lv2 stands for: called when the emulator boots a
+// GameOS process
+void lv1_boot_gameos();
+
+// The partition lv1_load_guest_os makes: the PlayStation 2 emulator's
+void lv1_set_ps2_partition();
+
+// The console's power-off: what lv1 keeps across the partitions it boots (lparmgr's state) ends with it. A swap of
+// partitions (Emulator::SwapPartition) is not one.
+void lv1_power_off();
+
+// The External interrupt condition of a PPE thread of the GameOS partition: 1 while one of the thread's plugs is
+// raised and enabled, notified when it rises. RPCS3's lv2 takes the interrupt where it waits on this.
+atomic_t<u32>& lv1_gameos_external_line(u32 hw_thread);
 
 // The PPU thread IDs of the partition's two PPE hardware threads, for interrupt delivery
 void lv1_register_guest_threads(u32 thread0_id, u32 thread1_id);

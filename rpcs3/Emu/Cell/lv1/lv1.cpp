@@ -10,6 +10,7 @@
 
 #include "Emu/IdManager.h"
 #include "Emu/System.h"
+#include "Emu/VFS.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/SPUThread.h"
@@ -40,11 +41,6 @@ LOG_CHANNEL(lv1);
 
 namespace
 {
-	// The inter-lpar parameter lparmgr (lv1 process 1) holds: what the GameOS left with it (service 10 from
-	// the GameOS, 0x8001b6c0, at most 0x600 bytes) for the next partition. lparmgr outlives the partitions, so
-	// the parameter outlives the emulated GameOS that set it.
-	shared_mutex g_inter_lpar_parameter_mutex;
-	std::vector<u8> g_inter_lpar_parameter;
 
 	// Bumped whenever the hash table SDR1 points to may translate differently (an entry written, another
 	// table selected), so that the PPE threads drop the translations they cached
@@ -52,6 +48,9 @@ namespace
 
 	// The LAID of the PS2 partition, the one lv1 itself names for the disk (0x25b77c) and default.spp lists
 	constexpr u64 ps2_partition_laid = 0x1020000003000001;
+
+	// The LAID of the GameOS partition (lv1_disk.cpp)
+	constexpr u64 gameos_partition_laid = 0x1070000002000001;
 
 	// APPROXIMATION (lv1.md, "Approximations"): the south bridge revision
 	// register lv1 reads at boot (0x24000087000, 0x22c66c) has not been determined for a CECHA01. The model
@@ -84,6 +83,15 @@ namespace
 	// the first memory window it finds and uses 4 KB of it (0x1d4ec..0x1d528).
 	constexpr u64 ps2_chip_bar0 = 0x60000000;
 	constexpr u64 ps2_chip_bar0_size = 0x100000;
+
+	// The devices lv1's storage system object registers on the model's console, by slot (see the repository's
+	// bus 4): the type 0xff device (class 0x35e518: type 0x2747d8, port 0x2532c8 = 0), the flash (0x35e6e8: its
+	// type +8520, 0xe without a vflash; port 0), the BD drive (0x35e370: type 5, port the ATA port times two
+	// plus the device, 0x271884 = 0) and the disk (0x35e1c8: type 0, port 0x26dbb4 = 2)
+	std::vector<std::array<u64, 4>> initial_storage_device_table()
+	{
+		return {{4, 0, 0xff, 0}, {4, 1, 0xe, 0}, {4, 2, 5, 0}, {4, 3, 0, 2}};
+	}
 
 	std::set<u64> initial_ioids()
 	{
@@ -118,6 +126,18 @@ namespace
 		std::array<u64, 4> status{}; // plugs whose connected outlet is raised
 		std::array<u64, 4> mask{}; // plugs enabled by lv1_set_interrupt_mask
 		std::map<u32, u64> plug_outlets; // the outlet connected to each plug
+
+		// The 64 bytes of partition memory lv1_configure_irq_state_bitmap gave for the thread, as an emulator
+		// address, 0 while lv1 keeps the status and mask itself. lv1 keeps a pointer to the status block and one to
+		// the mask block in the thread's context (+1728, +1736): its own (+1744, +1776), or the bitmap's +0 and
+		// +32 (0x2c4120). A plug's status goes to both lv1's copy (+1696) and the block (0x2c6620..0x2c6634), and
+		// the mask is read from the block, where the partition writes it.
+		u32 bitmap = 0;
+
+		u64 enabled(u32 word) const
+		{
+			return bitmap ? +*vm::get_super_ptr<be_t<u64>>(bitmap + 32 + word * 8) : mask[word];
+		}
 	};
 
 	// A virtual address space: a hashed page table of 128-byte PTE groups, eight 16-byte entries each (Book
@@ -131,9 +151,50 @@ namespace
 		std::vector<u64> htab; // two doublewords per entry
 	};
 
+	// The External interrupt condition of each PPE thread while the partition is the GameOS (lv1_gameos_external_line)
+	atomic_t<u32> g_gameos_external_line[2]{};
+
+	// lparmgr (lv1 process 1) and its data live as long as lv1 does, from the console's power-on to its power-off,
+	// while the partitions it boots come and go. The emulator makes lv1_state for each partition it runs, so what
+	// lparmgr keeps is here, outside it; it is dropped at power-off (lv1_power_off).
+	struct lv1_lparmgr
+	{
+		// The next operation the partition chose with system manager service 5 (0xc0000578), and the operating
+		// system it names
+		u8 next_op = 0;
+		u8 next_os = 0;
+
+		// The kind of partition lparmgr boots next (0xc0000570, set with the next operation 0x82 at 0x8001c080:
+		// 1 the GameOS, 2 the PlayStation 2 partition, 3 for operating system 4, 5 otherwise)
+		std::optional<u64> next_kind;
+
+		// lparmgr sent the partition its shutdown command and waits for the response (0xc000d19f, 0x8001aee0)
+		bool command_sent = false;
+
+		// The inter-lpar parameter lparmgr holds for the partition started next (system manager service 10,
+		// 0x8001b6c0, at most 0x600 bytes; given once by service 9 operation 1)
+		std::vector<u8> inter_lpar_parameter;
+
+		// sys.boot.gos as lparmgr rewrote it with service 5 (0x8001c004 -> 0x80032ad4), the operating system the
+		// console boots after a power cycle; nothing of the model reads it
+		std::optional<u8> boot_gos;
+	};
+
+	std::mutex g_lparmgr_mutex;
+	lv1_lparmgr g_lparmgr;
+
 	struct lv1_state
 	{
 		shared_mutex mutex;
+
+		// The partition lv1 runs: its LAID (the authority lv1's access checks go by, 0x31ce8c) and the size of
+		// its memory from logical partition address 0, which the model keeps at the same emulator addresses.
+		// lv1_load_guest_os makes the PlayStation 2 partition, lv1_boot_gameos the GameOS one.
+		u64 laid = 0;
+		u64 region0_size = 0;
+
+		// The partition's logical PU: the id lv1_get_logical_ppe_id gives and the calls that name a thread take
+		u64 ppe_id = umax;
 
 		std::map<u64, lv1_outlet> outlets;
 
@@ -266,12 +327,20 @@ namespace
 
 			// The bytes the peer wrote and the partition has not read yet (+0x78 of the port counts them)
 			std::deque<u8> rx;
+
+			// The size of the peer's receive buffer (+0x48 -> +0x70, get_virtual_uart_param 5), when known. The
+			// peers read what arrives, so their buffer holds no bytes (parameter 6).
+			std::optional<u64> peer_rx_buffer_size;
 		};
 
 		// Port 0 is lparmgr's AV settings manager ("avset", constructed with port 0 at 0x80007654 and built with a
 		// receive buffer of 0x800 for PS3_LPAR and the PS2 partitions at 0x800073b8 -> 0x80007210), port 2 its
-		// system manager, port 10 the Secure LPAR Loader's dispatcher
-		std::map<u64, vuart_port> vuart_ports{{0, {0x800}}, {2, {0x800}}, {10, {0x1000}}};
+		// system manager, port 10 the Secure LPAR Loader's dispatcher.
+		// APPROXIMATION (lv1.md, "Approximations"): lparmgr's own end of port 2 is the file
+		// /proc/partitions/N/vuart/2 it opens after constructing the port (0x8001b218, lv1's vuart_file.cc); how
+		// lv1 builds that end and its receive buffer has not been followed. Its size is taken to be the 0x800 bytes
+		// lparmgr gives the partition's end.
+		std::map<u64, vuart_port> vuart_ports{{0, {0x800}}, {2, {.rx_buffer_size = 0x800, .peer_rx_buffer_size = 0x800}}, {10, {0x1000}}};
 
 		// lparmgr's side of port 0: the bytes of an AV settings packet not complete yet
 		std::vector<u8> avset_pending;
@@ -284,9 +353,6 @@ namespace
 		// The Secure LPAR Loader's side of port 10: the bytes of a dispatcher request not complete yet
 		std::vector<u8> dispatcher_pending;
 
-		// The next operation the partition chose with system manager service 5, and the operating system it names
-		u8 sysmgr_next_op = 0;
-		u8 sysmgr_next_os = 0;
 
 		// lv1's copy of the virtual UART interrupt bitmap (+0x38 of its virtual UART object) and how many ports
 		// have their bit set (+0x898)
@@ -440,6 +506,40 @@ namespace
 
 		std::map<u64, std::array<std::optional<storage_request>, 16>> storage_requests;
 
+		// The flags each storage device was opened with (+0x9f8/+0xa38 for the two openers, 0x2545a4): bit 63 asks
+		// for the device's events, the bits lv1 posts to the opener (+0xa28/+0xa68, 0x25481c) and
+		// lv1_storage_get_async_status hands over as tag -1. Device -1 is the storage system object.
+		std::map<u64, u64> storage_open_flags;
+		std::map<u64, u64> storage_events;
+
+		// The storage system object (bus 4, device -1; lv1 0x368388, vtable 0x35dd30): its table of the devices
+		// registered (+3592, 32 bytes each: bus, device, type, port; the count at +3784) and how many of them have had
+		// their regions probed (+3792). Each device registers in slot order at lv1's boot (0x252c50 -> 0x2597d8 with
+		// the type and port of its class's methods +296 and +312) and its region probe follows at once (0x252dcc
+		// -> 0x259750 -> 0x258f14).
+		std::vector<std::array<u64, 4>> storage_device_table = initial_storage_device_table();
+		u64 storage_devices_probed = storage_device_table.size();
+
+		// The partition's notification session on it (made by its open, 0x259048 -> 0x2c1b88): the event mask the
+		// notify command set (+48), the next table entries to report as device ready (+56) and as region probed
+		// (+64), and a read waiting for an event (+72, its tag at +80)
+		struct storage_notification
+		{
+			u64 mask = 0;
+			u64 ready_next = 0;
+			u64 probed_next = 0;
+
+			struct waiting_read
+			{
+				u64 tag;
+				u32 buffer;
+			};
+
+			std::optional<waiting_read> waiting;
+		};
+
+		std::optional<storage_notification> storage_session;
+
 		// The BD drive behind storage device 2, and the lock of its commands (taken without lv1's or after it)
 		lv1_bdvd bdvd;
 		std::mutex bdvd_mutex;
@@ -454,6 +554,7 @@ namespace
 		};
 
 		std::array<std::optional<storage_command>, 4> storage_running;
+		std::array<std::deque<storage_command>, 4> storage_queued;
 		std::array<atomic_t<u32>, 4> storage_started{};
 
 		// Whether the partition has opened the RSX (lv1_gpu_open): lv1 keeps the id of the partition that owns
@@ -543,10 +644,180 @@ namespace
 		unknown, // the node is not modelled
 	};
 
+	// A storage device as lv1 4.93 registers it on bus 4 (0x252c50) and probes its regions (0x25b16c)
+	struct storage_registration
+	{
+		u64 type; // the class's method +296
+		u64 blk_size; // +3464
+		u64 n_blocks; // +3472
+		u64 port; // method +312
+		u64 meddling; // method +248
+		std::vector<lv1_storage_region> regions; // the regions a partition may see, in their probe order
+	};
+
+	// The loader parameter sys.hw.config: the console's hardware configuration word, which lv1 reads by name from the
+	// loader's parameters (0x2bacb4, e.g. for the BD drive's meddling at 0x2718bc) and which the platform management
+	// partition's repository holds as sys.hw.config (read by lv2 4.93's syscall 393, 0xbc48). The value is the
+	// console's own, given to lv1 by the loader. The bits the firmware is seen to test:
+	// - 0x0000000000000010, the BD drive: the VSH opens device 0x101000000000006 only with it (vsh.elf 0x436c14);
+	// - 0x0000000000000100, PlayStation 2 hardware with the Emotion Engine and the Graphics Synthesizer, and
+	//   0x2000000000000000, the Graphics Synthesizer alone: explore_plugin takes a PlayStation 2 disc as playable
+	//   with either (0xdd9a8 tests byte 6 bit 0, then byte 0 bit 0x20) and as unsupported otherwise (reason 9 at
+	//   +0x2c4, "This model of the PS3 system is not compatible with PlayStation 2 format software");
+	// - 0x1000000000000000: set, the BD drive's meddling is 0 (0x2718f0).
+	// DERIVED WITH PUBLIC FACTS: the CECHA01's word has not been read from a console. psdevwiki (PS2 Compatibility)
+	// gives the word of a backwards compatible console as 0x20000000fffffeff (the Graphics Synthesizer bit, the
+	// Emotion Engine one clear: a CECHC or CECHE) and the CECHA as the model with both chips, so the model has the
+	// drive and the Emotion Engine bits; every other bit is 0, its meaning not followed.
+	constexpr u64 lv1_sys_hw_config = 0x0000000000000110;
+
+	// The storage devices of the model in their slots (initial_storage_device_table), as their classes register them
+	storage_registration storage_device_registration(u64 slot)
+	{
+		switch (slot)
+		{
+		case 0:
+		{
+			// The type 0xff device (encdec_device, vtable 0x35e518, made at 0x27496c): type 0xff (0x2747d8), 2048-byte
+			// sectors and 0x7fffffff of them, port and meddling 0 (0x2532c8, 0x253364). It has no region table
+			// (method +336 false), so its one region is region 0 (0x25aed0).
+			return {0xff, 2048, 0x7fffffff, 0, 0, {{0, 0x7fffffff, false}}};
+		}
+		case 1:
+		{
+			// The flash (vtable 0x35e6e8): its type (+8520, 0x2799c4), 512-byte sectors, port and meddling 0 (the
+			// generic 0x2532c8 and 0x253364), and the regions of its table (lv1_flash.h)
+			return {0xe, 512, lv1_flash_sectors, 0, 0, {lv1_flash_regions.begin(), lv1_flash_regions.end()}};
+		}
+		case 2:
+		{
+			// The BD drive (vtable 0x35e370): type 5 (0x27187c), 2048-byte sectors and 0x7fffffff of them, port
+			// 0x271884 (its ATA port * 2 + drive: the master of port 0) and region 0 only (method +336 false).
+			// meddling (0x2718bc) is 1 unless bit 60 of the loader parameter sys.hw.config is set; 1 is also what the
+			// public 3.41 GameOS dump of a retail console shows (psdevwiki, Repository Node - 3.41 GameOS, bus 4
+			// device 2).
+			return {5, 2048, 0x7fffffff, 0, (lv1_sys_hw_config >> 60 & 1) ^ 1, {{0, 0x7fffffff, false}}};
+		}
+		case 3:
+		{
+			// The disk (vtable 0x35e1c8): type 0 (0x26d9d0), 512-byte sectors, port 0x26dbb4 (port * 2 + drive: the
+			// master of port 1, lv1_disk.cpp) and the regions of its table (lv1_disk.h)
+			return {0, 512, lv1_disk_sectors(), 2, 0, lv1_disk_visible_regions()};
+		}
+		default: fmt::throw_exception("lv1: no storage device in slot %u", slot);
+		}
+	}
+
+	// bus4's devices. At boot lv1 makes a node for each of 7 slots that has none (0x2520a0..0x252398): id the
+	// slot, type 0x20, interrupt 0 = {2, 0}, and blk_size, n_blocks, port, meddling, hosttype, region0 to region7
+	// (id, start, size, crypto) and n_regs as {0, 0xdeadbeef}. A device that registers (0x252f08) writes its node
+	// with its slot as id and its type (0x23830c), interrupt 0 = {2, 0} (0x2387f8), blk_size, n_blocks, port,
+	// meddling and hosttype (the class's method +304: its type for every class here, 0x253294), and num_dev; the
+	// region probe writes region<K> for the K-th region a partition may see (+80 set, and its first access entry's
+	// rights -1 or bit 3 clear) with id K, its start, size and crypto, then n_regs (0x25b16c).
+	repo_lookup storage_repository_read(const repo_keys& keys, u64& v1, u64& v2)
+	{
+		constexpr u64 slots = 7;
+		constexpr u64 placeholder = 0xdeadbeef;
+
+		const u64 dev0 = repo_key("dev");
+
+		if (keys[0] != repo_first("bus", 4) || keys[1] < dev0 || keys[1] >= dev0 + slots)
+		{
+			return repo_lookup::unknown;
+		}
+
+		const u64 slot = keys[1] - dev0;
+		const bool registered = slot < initial_storage_device_table().size();
+		const auto found = [&](u64 value1, u64 value2)
+		{
+			v1 = value1;
+			v2 = value2;
+			return repo_lookup::found;
+		};
+
+		if (keys[3] == 0)
+		{
+			if (keys[2] == repo_key("intr", 0))
+			{
+				return found(2, 0);
+			}
+
+			if (keys[2] == repo_key("id"))
+			{
+				return found(slot, 0);
+			}
+
+			if (!registered)
+			{
+				if (keys[2] == repo_key("type"))
+				{
+					return found(0x20, 0);
+				}
+
+				for (std::string_view name : {"blk_size", "n_blocks", "port", "meddling", "hosttype", "n_regs"})
+				{
+					if (keys[2] == repo_key(name))
+					{
+						return found(0, placeholder);
+					}
+				}
+
+				return repo_lookup::unknown;
+			}
+
+			const storage_registration device = storage_device_registration(slot);
+
+			if (keys[2] == repo_key("type") || keys[2] == repo_key("hosttype")) return found(device.type, 0);
+			if (keys[2] == repo_key("blk_size")) return found(device.blk_size, 0);
+			if (keys[2] == repo_key("n_blocks")) return found(device.n_blocks, 0);
+			if (keys[2] == repo_key("port")) return found(device.port, 0);
+			if (keys[2] == repo_key("meddling")) return found(device.meddling, 0);
+			if (keys[2] == repo_key("n_regs")) return found(device.regions.size(), 0);
+
+			return repo_lookup::unknown;
+		}
+
+		const u64 region0 = repo_key("region");
+
+		if (keys[2] < region0 || keys[2] >= region0 + 8)
+		{
+			return repo_lookup::unknown;
+		}
+
+		const u64 k = keys[2] - region0;
+		const bool fields[]{keys[3] == repo_key("id"), keys[3] == repo_key("start"), keys[3] == repo_key("size"), keys[3] == repo_key("crypto")};
+
+		if (!fields[0] && !fields[1] && !fields[2] && !fields[3])
+		{
+			return repo_lookup::unknown;
+		}
+
+		if (!registered)
+		{
+			return found(0, placeholder);
+		}
+
+		const storage_registration device = storage_device_registration(slot);
+
+		if (k >= device.regions.size())
+		{
+			return found(0, placeholder);
+		}
+
+		const lv1_storage_region& r = device.regions[k];
+		return found(fields[0] ? k : fields[1] ? r.start : fields[2] ? r.size : u64{r.crypto}, 0);
+	}
+
 	// The nodes of the repository of the platform management partition (lpar 1) that this model knows, each
 	// from the constants of the lv1 4.93 code that creates it at boot (0x23906c)
 	repo_lookup pme_repository_read(const repo_keys& keys, u64& v1, u64& v2)
 	{
+		if (const repo_lookup storage = storage_repository_read(keys, v1, v2); storage != repo_lookup::unknown)
+		{
+			return storage;
+		}
+
 		static const std::map<repo_keys, std::array<u64, 2>> s_nodes = []
 		{
 			std::map<repo_keys, std::array<u64, 2>> n;
@@ -643,17 +914,23 @@ namespace
 			// mode (0x43030).
 			n[{repo_first("ss", 0), repo_key("param"), repo_key("product"), repo_key("mode")}] = {0xff, 0};
 
+			// sys.hw.config: the loader parameter of the same name (lv1_sys_hw_config). lv1's code that makes the node
+			// has not been followed; its reader, lv2's syscall 393, uses the first value only.
+			n[{repo_first("sys", 0), repo_key("hw"), repo_key("config"), 0}] = {lv1_sys_hw_config, 0};
+
+			// be0.0.clock: the frequency the timebase counts at. lparmgr reads these keys and logs the first value
+			// as "sysmgr : tb_frequency" (0x8001f01c..0x8001f050), and ps2_emu, given the XMB's clock in its boot
+			// parameters, keeps time as the timebase divided by it (0xf860, 0x1dfec; 80 MHz is taken as 79.8 MHz,
+			// 0x1e024..0x1e060). Whatever lv1 stores, it is the rate of the partition's timebase, which in this model
+			// is lv1_timebase_freq. lv1's code that makes the node has not been followed, and neither reader uses
+			// the second value.
+			n[{repo_first("be", 0), 0, repo_key("clock"), 0}] = {lv1_timebase_freq, 0};
+
 			n[{bus(4), id, 0, 0}] = {4, 0};
 			n[{bus(4), type, 0, 0}] = {5, 0};
-			n[{bus(4), num_dev, 0, 0}] = {4, 0};
+			n[{bus(4), num_dev, 0, 0}] = {initial_storage_device_table().size(), 0};
 
-			for (u64 slot = 0; slot < 4; slot++)
-			{
-				static constexpr u64 storage_types[4]{0xff, 0xe, 5, 0};
-				n[{bus(4), dev(slot), id, 0}] = {slot, 0};
-				n[{bus(4), dev(slot), type, 0}] = {storage_types[slot], 0};
-				n[{bus(4), dev(slot), intr(0), 0}] = {2, 0};
-			}
+			// The devices' nodes: storage_repository_read
 
 			return n;
 		}();
@@ -877,7 +1154,7 @@ namespace
 	// it mapped
 	bool lpar_page_owned(const lv1_state& lv1s, u64 address, u64 size)
 	{
-		if (address + size <= lv1_guest_region0_size)
+		if (address + size <= lv1s.region0_size)
 		{
 			return true;
 		}
@@ -916,6 +1193,7 @@ namespace
 	}
 
 	void raise_outlet(lv1_state& lv1s, lv1_outlet& outlet);
+	std::optional<u32> partition_memory(const lv1_state& lv1s, u64 lpar_addr, u64 size);
 
 	// What lv1 does when a port's state changes (0x2f21f0..0x2f2394): the port's bit in the bitmap follows
 	// whether its status meets its interrupt mask. Port n is bit 63 - n % 64 of doubleword n / 64; lv1 keeps
@@ -940,7 +1218,7 @@ namespace
 
 		if (lv1s.vuart_irq_outlet != umax)
 		{
-			vm::write64(static_cast<u32>(lv1s.vuart_irq_bitmap + port / 64 * 8), word);
+			vm::write64(ensure(partition_memory(lv1s, lv1s.vuart_irq_bitmap + port / 64 * 8, 8)).value(), word);
 		}
 
 		if (!on)
@@ -1027,6 +1305,38 @@ namespace
 		vuart_update_interrupt(lv1s, 10);
 	}
 
+	// lparmgr shuts the partition down (0x8001d3e0: " lparmgr : shutdown %s partition... ", the process call 0x80032c5c
+	// that stops it) and its state machine destroys it (0x8001d45c) and boots the partition of the next kind
+	// (0xc0000570). Kind 2 is the PlayStation 2 partition, whose class lparmgr picks by the hardware configuration
+	// (0x8001d0c0..0x8001d190): SCE_CELLOS_SYSTEM_MGR_PS2 (PS2_LPAR) when sys.hw.config has bit 8 and not bit 61
+	// (0x8001e9d0, a console with the PS2 chips); default.spp names its image /local_sys0/ps2emu/ps2_emu.self, the
+	// flash FAT the GameOS mounts as /dev_flash. The other kinds and classes have not been followed.
+	//
+	// The partition is the emulator's guest: its memory, its threads and the objects of its kernel. The emulator
+	// destroys it and boots the next in the same run (Emulator::SwapPartition), while lv1 and lparmgr (g_lparmgr)
+	// go on.
+	void shutdown_partition()
+	{
+		const bool ps2_chips = !(lv1_sys_hw_config >> 61 & 1) && (lv1_sys_hw_config >> 8 & 1);
+		const std::optional<u64> next_kind = g_lparmgr.next_kind;
+
+		if (next_kind != 2 || !ps2_chips)
+		{
+			fmt::throw_exception("lparmgr: booting partition kind %s after the shutdown has not been followed",
+				next_kind ? fmt::format("%u", *next_kind) : std::string("(none set)"));
+		}
+
+		const std::string image = vfs::get("/dev_flash/ps2emu/ps2_emu.self");
+
+		lv1.success("lparmgr: the partition is shut down; booting PS2_LPAR with %s (inter-lpar parameter of 0x%x bytes)",
+			image, g_lparmgr.inter_lpar_parameter.size());
+
+		Emu.CallFromMainThread([image]()
+		{
+			Emu.SwapPartition(image);
+		});
+	}
+
 	// A system manager message the partition sent on virtual UART port 2, as lparmgr handles it (lv1 process
 	// 1, 0x8001b014): the header is Linux's struct ps3_sys_manager_header (drivers/ps3/ps3-sys-manager.c),
 	// and the service is the low byte of its service id (header byte 9), which indexes lparmgr's table of
@@ -1042,25 +1352,93 @@ namespace
 		{
 			// Set the next operation (0x8001beac, Linux's ps3_sys_manager_send_next_op): payload byte 1 is the
 			// operation (0x82 rebooting the partition, 1 and 2 the system's shutdown and reboot, 17 and 18 the
-			// shutdown variants of 0x8001bef4) and byte 2 the operating system to start next (1 here). lparmgr
-			// checks the partition's privileges (its record's +456) and keeps the choice for the shutdown request
-			// that follows. No answer.
+			// shutdown variants of 0x8001bef4) and byte 2 the operating system to start next. lparmgr checks the
+			// partition's privileges (its record's +456) and keeps the choice for the shutdown request that
+			// follows. No answer.
 			if (payload.size() < 3)
 			{
 				break;
 			}
 
-			lv1s.sysmgr_next_op = payload[1];
-			lv1s.sysmgr_next_os = payload[2];
-			lv1.warning("System manager: the partition asks for the next operation 0x%x (operating system %u)", payload[1], payload[2]);
+			const u8 op = payload[1];
+			const u8 os = payload[2];
+			std::lock_guard lock(g_lparmgr_mutex);
+			g_lparmgr.next_op = op;
+			g_lparmgr.next_os = os;
+
+			// The GameOS's record (its class, 0x8001e464): operating system 1 at +24, and the privileges at +456
+			// with 0x03fbf7ee set on top of what the base class gave. The PlayStation 2 partition's record
+			// (0x8001e364 -> 0x8001e2a8) has not been followed, nor have the operations other than 0x82.
+			if (op != 0x82 || lv1s.laid != gameos_partition_laid)
+			{
+				lv1.warning("System manager: the partition asks for the next operation 0x%x (operating system %u)", op, os);
+				return;
+			}
+
+			constexpr u8 gameos_os = 1;
+			constexpr u64 gameos_privileges = 0x03fbf7ee;
+
+			// Operation 0x82 (0x8001bf88): operating system 4 with privilege 0x400000 goes to 0x8001bfcc, which has
+			// not been followed. Otherwise the partition needs privilege 4 to name operating system 1 and 8 to name
+			// 2 (0x8001bfdc, 0x8001bfe8); without it, or for another operating system, lparmgr logs "can't boot
+			// gos, id=%d (no privilege)" and goes to 0x80020d78, which has not been followed.
+			const u64 needed = os == 1 ? 4 : os == 2 ? 8 : 0;
+
+			if (os == 4 || !(gameos_privileges & needed))
+			{
+				fmt::throw_exception("System manager: the next operation 0x82 for operating system %u (0x8001bfcc, 0x8001c0c8) has not been followed", os);
+			}
+
+			// An operating system other than the partition's own is written to the flash parameter sys.boot.gos as
+			// os - 1 (0x8001c004 -> 0x80032ad4; "rewrite %d failed" otherwise)
+			if (os != gameos_os)
+			{
+				g_lparmgr.boot_gos = static_cast<u8>(os - 1);
+				lv1.notice("lparmgr: sys.boot.gos is rewritten to %u", os - 1);
+			}
+
+			// 0x8001c080: the next operation 0x82 (0xc0000578) and the kind of partition to boot (0xc0000570)
+			g_lparmgr.next_kind = os == 2 ? 2 : os == 4 ? 3 : os == 1 ? 1 : 5;
+			lv1.notice("System manager: next operation 0x82, partition kind %u (operating system %u)", *g_lparmgr.next_kind, os);
 			return;
 		}
 		case 10:
 		{
-			// The inter-lpar parameter for the partition started next (0x8001b6c0), as ps2_emu builds it when it
-			// quits (0x1f03c, 0x5a8 bytes): byte 0 1, bytes 2..3 the size that follows (0x5a0), byte 8 its exit
-			// code, then 128 and 256 bytes of its state (0x500d68 +540 and +280), a word and 1024 bytes (+668,
-			// +672) and 16 more (+2384). lparmgr keeps it for the next partition; none runs here.
+			// The inter-lpar parameter for the partition started next (0x8001b6c0): byte 1 is its type and the
+			// halfword at +2 its length. For types 0 and 1 lparmgr copies that many bytes (at most 0x600, "inter lpar
+			// parameter size over") from +8 into its buffer, replacing what it held (0x800348f8, 0x80020adc); type 3
+			// goes to 0x80020b88 for a partition whose record has bit 0x01000000 of +456, which has not been
+			// followed; other types are dropped. No answer. ps2_emu sends it when it quits (0x1f03c, 0x5a8 bytes):
+			// type 1, length 0x5a0, its exit code at +8, then 128 and 256 bytes of its state (0x500d68 +540 and
+			// +280), a word and 1024 bytes (+668, +672) and 16 more (+2384).
+			if (payload.size() < 4)
+			{
+				break;
+			}
+
+			const u8 type = payload[1];
+			const u32 length = std::min<u32>(read_from_ptr<be_t<u16>>(payload, 2), 0x600);
+
+			if (type == 3)
+			{
+				fmt::throw_exception("System manager: an inter-lpar parameter of type 3 (0x80020b88) is not implemented");
+			}
+
+			if (type > 1)
+			{
+				return;
+			}
+
+			if (payload.size() < 8 + length)
+			{
+				fmt::throw_exception("System manager: an inter-lpar parameter of 0x%x bytes in a packet of 0x%x: what lparmgr copies past the packet has not been determined", length, payload.size());
+			}
+
+			{
+				std::lock_guard lock(g_lparmgr_mutex);
+				g_lparmgr.inter_lpar_parameter.assign(payload.begin() + 8, payload.begin() + 8 + length);
+			}
+
 			std::string text;
 
 			for (usz i = 12; i < std::min<usz>(payload.size(), 12 + 128 + 256); i++)
@@ -1074,22 +1452,66 @@ namespace
 		}
 		case 1:
 		{
-			// A request (0x8001afc0, Linux's ps3_sys_manager_send_request_shutdown): payload byte 1 is its type, 1
-			// asking lparmgr to shut the partition down, after which lparmgr carries out the next operation set
-			// with service 5 (rebooting this partition into the operating system named there). The model runs no
-			// other partition, so the emulation stops here.
-			if (payload.size() < 2 || payload[1] != 1)
+			// A request (0x8001afc0, Linux's ps3_sys_manager_send_request_shutdown): with byte 1 at 1 and byte 2 at 0,
+			// lparmgr shuts the partition down (0x8001da40 -> 0x8001d790); other requests go to 0x8001af6c, which has
+			// not been followed. 0x8001d790 takes the request only from a running partition (state 2 at +16, "shutdown
+			// %s rejected (invalid lpar state %d)" otherwise), which the model's partition is. It logs "start
+			// shutdown partition", tells its thermal and AV settings managers (0x800194d0, not modelled), and sends
+			// the partition the shutdown command: service 3 with {1, 1} (0x8001aea0), after which it waits for the
+			// response (0xc000d19f set at 0x8001aee0).
+			if (payload.size() < 3 || payload[1] != 1 || payload[2] != 0)
 			{
 				break;
 			}
 
-			lv1.success("System manager: the partition asks to be shut down (next operation 0x%x, operating system %u): emulation ends",
-				lv1s.sysmgr_next_op, lv1s.sysmgr_next_os);
-
-			Emu.CallFromMainThread([]()
 			{
-				Emu.GracefulShutdown(false);
-			});
+				std::lock_guard lock(g_lparmgr_mutex);
+				lv1.notice("System manager: start shutdown partition (next operation 0x%x, operating system %u)", g_lparmgr.next_op, g_lparmgr.next_os);
+				g_lparmgr.command_sent = true;
+			}
+
+			u8 command[16]{1, 1};
+			sysmgr_send(lv1s, 3, 0, command);
+
+			// ps2_emu reads port 2 only while it boots (0x1e5ac, 0x1f520..0x1f7cc), so it does not answer the command.
+			// What lparmgr does with a partition that does not answer has not been followed; the model ends the
+			// emulation here.
+			if (lv1s.laid == ps2_partition_laid)
+			{
+				lv1.success("System manager: the PlayStation 2 partition does not answer the shutdown command: emulation ends");
+
+				Emu.CallFromMainThread([]()
+				{
+					Emu.GracefulShutdown(false);
+				});
+			}
+
+			return;
+		}
+		case 2:
+		{
+			// A response (0x8001a724): byte 4 is its type; a type other than 0 is logged ("receive unknown response")
+			// and dropped. A response while lparmgr waits for one after its command (0xc000d19f) ends the wait and
+			// shuts the partition down (0x8001d3e0).
+			if (payload.size() < 5)
+			{
+				break;
+			}
+
+			if (payload[4] != 0)
+			{
+				lv1.error("System manager: a response of unknown type %u", payload[4]);
+				return;
+			}
+
+			std::lock_guard lock(g_lparmgr_mutex);
+
+			if (!std::exchange(g_lparmgr.command_sent, false))
+			{
+				return;
+			}
+
+			shutdown_partition();
 			return;
 		}
 		case 8:
@@ -1147,8 +1569,8 @@ namespace
 			// once (0x8001c1ec..0x8001c288)
 			std::vector<u8> parameter;
 			{
-				std::lock_guard lock(g_inter_lpar_parameter_mutex);
-				parameter = std::exchange(g_inter_lpar_parameter, {});
+				std::lock_guard lock(g_lparmgr_mutex);
+				parameter = std::exchange(g_lparmgr.inter_lpar_parameter, {});
 			}
 
 			u8 reply[8]{op, 0};
@@ -1197,14 +1619,8 @@ namespace
 		{
 			// The storage devices by slot (0x236594 -> 0x2365e0): slots 0 to 6, of which the model's console
 			// fills 0 to 3 (see the repository); -1 names the storage system itself, the object lv1's boot builds
-			// at 0x2512a4 and keeps at 0x368388 (constructor 0x2527d0 -> 0x259280, class table 0x335628), whose
-			// methods have not been followed. ps2_emu does not name it.
-			if (dev_id == umax)
-			{
-				fmt::throw_exception("%s(4, -1): the storage system object is not modelled", call);
-			}
-
-			if (dev_id > 3)
+			// at 0x2512a4 and keeps at 0x368388 (constructor 0x2527d0 -> 0x259280)
+			if (dev_id != umax && dev_id > 3)
 			{
 				return lv1_status(LV1_NO_ENTRY, 2);
 			}
@@ -1548,16 +1964,11 @@ namespace
 	}
 
 	// The device checks of the storage request calls (0x251be0, 0x251d70): a storage device by slot (0x251bf0,
-	// NO_ENTRY without an argument when the slot is empty; -1, the storage system itself, is not followed) that
-	// the partition holds open (the device's method +0x30, WRONG_STATE otherwise)
-	u64 check_storage_request(const lv1_state& lv1s, std::string_view call, u64 dev_id)
+	// NO_ENTRY without an argument when the slot is empty; -1 the storage system itself) that the partition holds
+	// open (the device's method +0x30, WRONG_STATE otherwise)
+	u64 check_storage_request(const lv1_state& lv1s, std::string_view, u64 dev_id)
 	{
-		if (dev_id == umax)
-		{
-			fmt::throw_exception("%s(-1): the storage system object is not modelled", call);
-		}
-
-		if (dev_id > 3)
+		if (dev_id != umax && dev_id > 3)
 		{
 			return lv1_status(LV1_NO_ENTRY);
 		}
@@ -1616,7 +2027,20 @@ namespace
 
 		for (u32 i = 0; i < 4; i++)
 		{
-			pending |= (irq.status[i] & irq.mask[i]) != 0;
+			pending |= (irq.status[i] & irq.enabled(i)) != 0;
+		}
+
+		// The GameOS kernel's thread: RPCS3's lv2 takes the interrupt where it waits on the line
+		if (lv1s.laid == gameos_partition_laid)
+		{
+			auto& line = g_gameos_external_line[hw_thread];
+
+			if (line.exchange(pending) != static_cast<u32>(pending) && pending)
+			{
+				line.notify_all();
+			}
+
+			return;
 		}
 
 		if (auto ppu = get_hw_thread(lv1s, hw_thread))
@@ -1634,11 +2058,37 @@ namespace
 		}
 	}
 
+	// The logical PU and thread a call names (lv1 4.93 0x2e9f5c..0x2e9f74, 0x2ea05c..0x2ea070 and the same in each
+	// such call): the partition's logical PU (an object of class 0x3030000000000001 in state 1, NO_ENTRY for the
+	// first argument otherwise) and one of its threads (0x2bf2fc gives two, NO_ENTRY for the second argument).
+	// Returns 0 when both name something.
+	u64 check_ppe_thread(const lv1_state& lv1s, u64 ppe_id, u64 thread_id)
+	{
+		if (ppe_id != lv1s.ppe_id)
+		{
+			return lv1_status(LV1_NO_ENTRY, 1);
+		}
+
+		if (thread_id >= 2)
+		{
+			return lv1_status(LV1_NO_ENTRY, 2);
+		}
+
+		return 0;
+	}
+
 	// Set or clear the status bit of a plug (lv1 4.93 0x2c65b8, 0x2c3794)
 	void set_plug_status(lv1_state& lv1s, u32 hw_thread, u32 plug, bool raised)
 	{
-		auto& status = lv1s.irq[hw_thread].status[plug_word(plug)];
+		auto& irq = lv1s.irq[hw_thread];
+		auto& status = irq.status[plug_word(plug)];
 		status = raised ? status | plug_bit(plug) : status & ~plug_bit(plug);
+
+		if (irq.bitmap)
+		{
+			*vm::get_super_ptr<be_t<u64>>(irq.bitmap + plug_word(plug) * 8) = status;
+		}
+
 		update_external_line(lv1s, hw_thread);
 	}
 
@@ -1673,6 +2123,167 @@ namespace
 		}
 
 		raise_outlet(lv1s, lv1s.outlets.at(port->second));
+	}
+
+	// The emulator address of size bytes of the partition's memory from a logical partition address, all of them in
+	// one region: its memory from address 0, or a region lv1_allocate_memory gave
+	std::optional<u32> partition_memory(const lv1_state& lv1s, u64 lpar_addr, u64 size)
+	{
+		if (lpar_addr + size <= lv1s.region0_size)
+		{
+			return static_cast<u32>(lpar_addr);
+		}
+
+		const auto region = lv1s.memory_regions.upper_bound(lpar_addr);
+
+		if (region == lv1s.memory_regions.begin())
+		{
+			return std::nullopt;
+		}
+
+		const auto& [base, memory] = *std::prev(region);
+
+		if (lpar_addr - base >= memory.size || size > memory.size - (lpar_addr - base))
+		{
+			return std::nullopt;
+		}
+
+		return memory.addr + static_cast<u32>(lpar_addr - base);
+	}
+
+	// Hand the storage system object's next event to a read of the partition's session (0x2592e4 from 0x259464, and
+	// 0x2597d8 / 0x258f14 when a device registers or is probed): with mask bit 0, the next device registered as
+	// event 0 (device ready); with bit 1, the next device probed as event 1 (region probe). The 512-byte buffer
+	// gets the type, then the entry's bus, device, type and port, each a doubleword (Linux's struct
+	// ps3_notification_device_event, arch/powerpc/platforms/ps3/device-init.c), and the read is done with
+	// status 0. Returns false while there is nothing to report.
+	bool storage_session_deliver(lv1_state& lv1s, u64 tag, u32 buffer)
+	{
+		auto& session = *lv1s.storage_session;
+		u64 type = 0;
+		u64 entry = 0;
+
+		if (session.mask & 1 && session.ready_next < lv1s.storage_device_table.size())
+		{
+			type = 0;
+			entry = session.ready_next++;
+		}
+		else if (session.mask & 2 && session.probed_next < lv1s.storage_devices_probed)
+		{
+			type = 1;
+			entry = session.probed_next++;
+		}
+		else if (session.mask & 4)
+		{
+			// Bit 2 (0x2595ec..) reports from another list of the object, which has not been followed
+			fmt::throw_exception("lv1 storage system: events of mask bit 2 are not implemented");
+		}
+		else
+		{
+			return false;
+		}
+
+		const auto& device = lv1s.storage_device_table[entry];
+		auto* event = vm::get_super_ptr<be_t<u64>>(buffer);
+		event[0] = type;
+
+		for (u32 i = 0; i < 4; i++)
+		{
+			event[1 + i] = device[i];
+		}
+
+		lv1.notice("lv1 storage system: event %u for device %d (type 0x%x, port %u), tag %u", type, static_cast<s64>(device[1]), device[2], device[3], tag);
+		lv1s.storage_requests[umax][tag] = lv1_state::storage_request{true, 0};
+		raise_storage_port(lv1s, umax);
+		return true;
+	}
+
+	// lv1_storage_read and lv1_storage_write on the storage system object: its read (vtable +256, 0x2592e4) waits
+	// for the session's next event, its write (+264, 0x25a664) takes the notify command. Both take one sector at
+	// sector 0 with flags 0, ILLEGAL otherwise, and do not look at the region; the buffer is 512 bytes of the
+	// partition's memory mapped with 0x254484 (WRONG_STATE for an address that is not memory, 0x25459c). The
+	// request takes a tag of the object's 16 (BUSY without one, 0x25397c). Returns the call's status; the tag goes
+	// to tag_out.
+	u64 storage_system_request(lv1_state& lv1s, bool write, u64 start_sector, u64 sector_count, u64 flags, u64 buffer, u64& tag_out)
+	{
+		if (start_sector != 0 || sector_count != 1 || flags != 0)
+		{
+			return lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+		}
+
+		// A read looks the partition's session up first (NO_ENTRY without one, 0x259394), a write after it has
+		// read the buffer (INTERNAL, 0x25a7b0)
+		if (!write && !lv1s.storage_session)
+		{
+			return lv1_status(LV1_NO_ENTRY);
+		}
+
+		if (!partition_memory(lv1s, buffer, 1))
+		{
+			return lv1_status(LV1_WRONG_STATE);
+		}
+
+		const auto data = partition_memory(lv1s, buffer, 512);
+
+		if (!data)
+		{
+			fmt::throw_exception("lv1 storage system: a buffer at 0x%x that is not 512 bytes of one memory region is not implemented", buffer);
+		}
+
+		if (write)
+		{
+			// The notify command: an operation code that has to be 0 (ILLEGAL otherwise, 0x25a710) and the event
+			// mask, which the session takes (0x25a8d0). lv1's own partition (id 1) gets mask 5 whatever it asks.
+			const auto* command = vm::get_super_ptr<const be_t<u64>>(*data);
+
+			if (command[0] != 0)
+			{
+				return lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			}
+
+			if (!lv1s.storage_session)
+			{
+				return lv1_status(LV1_INTERNAL_ERROR);
+			}
+
+			lv1s.storage_session->mask = command[1];
+			lv1.notice("lv1 storage system: notify command, event mask 0x%x", command[1]);
+		}
+
+		auto& requests = lv1s.storage_requests[umax];
+		const auto free_tag = std::find_if(requests.begin(), requests.end(), [](const auto& r) { return !r.has_value(); });
+
+		if (free_tag == requests.end())
+		{
+			return lv1_status(LV1_BUSY);
+		}
+
+		const u64 tag = free_tag - requests.begin();
+		*free_tag = lv1_state::storage_request{false, 0};
+		tag_out = tag;
+
+		if (write)
+		{
+			// The command is done at once (0x25a838)
+			*free_tag = lv1_state::storage_request{true, 0};
+			raise_storage_port(lv1s, umax);
+			return LV1_SUCCESS;
+		}
+
+		// One read waits at a time (+72); a second one while it does has not been followed
+		if (lv1s.storage_session->waiting)
+		{
+			fmt::throw_exception("lv1 storage system: a second read while one waits is not implemented");
+		}
+
+		if (!storage_session_deliver(lv1s, tag, *data))
+		{
+			auto& waiting = lv1s.storage_session->waiting.emplace();
+			waiting.tag = tag;
+			waiting.buffer = *data;
+		}
+
+		return LV1_SUCCESS;
 	}
 
 	// A storage device: the request the call started runs here, without lv1's lock (a read of the disc can take
@@ -1711,24 +2322,39 @@ namespace
 
 				raise_storage_port(lv1s, DevId);
 				lv1.trace("Storage device %u: tag %u done, status 0x%x", DevId, tag, status);
+
+				// Then the queue's next request starts (the BD drive's 0x271ef0 after 0x25642c: the head slot freed, the
+				// next slot that waits becomes the head and runs)
+				if (!lv1s.storage_queued[DevId].empty())
+				{
+					lv1s.storage_running[DevId] = std::move(lv1s.storage_queued[DevId].front());
+					lv1s.storage_queued[DevId].pop_front();
+					lv1s.storage_started[DevId]++;
+					lv1.trace("Storage device %u: tag %u starts after waiting", DevId, lv1s.storage_running[DevId]->tag);
+				}
 			}
 		}
 
 		static constexpr auto thread_name = DevId == 1 ? "lv1 Flash"sv : DevId == 2 ? "lv1 BD Drive"sv : "lv1 Disk"sv;
 	};
 
-	// Start a request on a storage device. lv1's device classes keep a queue of 16 entries of 88 bytes and start
-	// a request at once when the entry the queue's head names is free (and, for the ATA and ATAPI devices, the
-	// drive is ready): the flash 0x28010c (entries at +0x1970, head +0x1ef8, started by 0x27b62c), the disk's ATA
-	// device 0x26e7b0 (+0x1860, head +0x1de8), the BD drive's ATAPI device 0x272be4 (+0x1880, head +0x1e08,
-	// started by 0x27212c). Otherwise the request waits in the queue: for the flash until the running one ends,
-	// for the drives for a timer (0x26ea14, 0x272f18). Neither is followed: the model stops when a request is
-	// sent to a device while one runs.
+	// Start a request on a storage device. lv1's device classes keep a ring of 16 entries of 88 bytes (+8 the
+	// state: 1 free, 0 waiting, 2 running, 4 the head held while the drive is not ready, 3 cancelled) and start a
+	// request at once when the entry the ring's head names is free (and, for the ATA and ATAPI devices, the drive is
+	// ready): the flash 0x28010c (entries at +0x1970, head +0x1ef8, started by 0x27b62c), the disk's ATA device
+	// 0x26e7b0 (+0x1860, head +0x1de8), the BD drive's ATAPI device 0x272be4 for commands and 0x27394c for reads
+	// (+0x1880, head +0x1e08, started by 0x27212c and 0x260978). Otherwise the request waits in the first free entry
+	// from the head. When the running request ends, its completion (the BD drive's 0x27305c: 0x25642c, then
+	// 0x271ef0; the disk's 0x2713d8 onward) frees the head and starts the next entry that waits, which becomes the
+	// head. A drive that is not ready holds the head and retries on a timer (0x26ea14, 0x272f18); the model's drives
+	// are always ready. The ring has as many entries as lv1 has tags for the device (16), so it cannot be full.
 	void storage_start(lv1_state& lv1s, u64 dev_id, u64 tag, std::function<u64()> run)
 	{
 		if (lv1s.storage_running.at(dev_id))
 		{
-			fmt::throw_exception("lv1 storage: a request to device %u while tag %u runs (lv1 queues it) is not implemented", dev_id, lv1s.storage_running[dev_id]->tag);
+			lv1s.storage_queued.at(dev_id).push_back(lv1_state::storage_command{tag, std::move(run)});
+			lv1s.storage_requests[dev_id][tag] = lv1_state::storage_request{false, 0};
+			return;
 		}
 
 		switch (dev_id)
@@ -1797,7 +2423,7 @@ namespace
 
 		const u64 lpar = mapping->second.lpar_addr + (bus_addr - mapping->first);
 
-		if (lpar + size > lv1_guest_region0_size)
+		if (lpar + size > lv1s.region0_size)
 		{
 			fmt::throw_exception("Device DMA to logical partition address 0x%llx outside the memory from address 0 is not implemented", lpar);
 		}
@@ -1856,6 +2482,27 @@ namespace
 		}
 
 		return it->second;
+	}
+
+	// Whether the source of an event receive port still asks for it after an end of interrupt. lv1's end of interrupt
+	// (0x2dfc5c) clears the latch and the plug's status, then calls each listener the port keeps (+104, 0x2dfd88..
+	// 0x2dfddc). A storage device connected to the port (0x255254) adds one (0x2555c0) whose call (0x253304 -> the
+	// device's method +392, 0x253850, the same for every storage class and the storage system object) raises the
+	// port again when one of the device's 16 requests is done (+2728) and is the partition's (+2688) and not one of
+	// lv1's own (+2729 clear): a status the partition has not taken with get_async_status yet.
+	bool event_port_still_asked(lv1_state& lv1s, u64 port)
+	{
+		for (const auto& [dev_id, storage_port] : lv1s.storage_event_ports)
+		{
+			if (storage_port == port)
+			{
+				const auto& requests = lv1s.storage_requests[dev_id];
+				return std::any_of(requests.begin(), requests.end(), [](const auto& r) { return r && r->done; });
+			}
+		}
+
+		// The other event receive ports: their listeners have not been followed, and none is taken to ask again
+		return false;
 	}
 
 	// Whether the source of an outlet still asks for it after an end of interrupt (see lv1_end_of_interrupt)
@@ -3188,7 +3835,7 @@ namespace
 			const u64 lpar = translation->lpar_addr;
 			u32 addr;
 
-			if (lpar + 0x1000 <= lv1_guest_region0_size)
+			if (lpar + 0x1000 <= lv1s.region0_size)
 			{
 				addr = static_cast<u32>(lpar);
 			}
@@ -3232,6 +3879,49 @@ namespace
 
 		return result;
 	}
+}
+
+// The console's power-off: lv1 ends, and lparmgr with it
+void lv1_power_off()
+{
+	std::lock_guard lock(g_lparmgr_mutex);
+	g_lparmgr = {};
+}
+
+void lv1_boot_gameos()
+{
+	// Called while the emulator loads, before the objects of the system are made: lv1 exists first
+	g_fxo->need<lv1_state>();
+	auto& lv1s = g_fxo->get<lv1_state>();
+	std::lock_guard lock(lv1s.mutex);
+
+	// The GameOS partition's LAID, one of the two lv1's storage open method lets a disk open for (0x2545a4, see
+	// lv1_disk.cpp). Its memory from address 0 is the real mode region its kernel runs in (16 MB, bi.pu.1.rm_size);
+	// RPCS3's lv2 keeps nothing there, so the model gives it none: the memory the kernel hands to lv1 is memory
+	// lv1_allocate_memory gave, as lv2 4.93 allocates its own (0x2653c0, 0x26541c).
+	lv1s.laid = gameos_partition_laid;
+	lv1s.region0_size = 0;
+	lv1s.ppe_id = allocate_object_id(lv1s);
+
+	for (auto& line : g_gameos_external_line)
+	{
+		line.release(0);
+	}
+}
+
+void lv1_set_ps2_partition()
+{
+	g_fxo->need<lv1_state>();
+	auto& lv1s = g_fxo->get<lv1_state>();
+	std::lock_guard lock(lv1s.mutex);
+	lv1s.laid = ps2_partition_laid;
+	lv1s.region0_size = lv1_guest_region0_size;
+	lv1s.ppe_id = allocate_object_id(lv1s);
+}
+
+atomic_t<u32>& lv1_gameos_external_line(u32 hw_thread)
+{
+	return g_gameos_external_line[hw_thread];
 }
 
 bool lv1_guest_running()
@@ -3565,7 +4255,7 @@ u8* lv1_ps2_bridge_dma(u32 bus_addr, u32 size)
 	}
 
 	// A device masters the memory whatever protection the emulator put on its pages
-	if (*lpar + size <= lv1_guest_region0_size)
+	if (*lpar + size <= lv1s.region0_size)
 	{
 		return vm::get_super_ptr<u8>(static_cast<u32>(*lpar));
 	}
@@ -3665,12 +4355,6 @@ u64 lv1_timebase()
 	return timebase / freq * lv1_timebase_freq + timebase % freq * lv1_timebase_freq / freq;
 }
 
-void lv1_set_inter_lpar_parameter(std::span<const u8> parameter)
-{
-	std::lock_guard lock(g_inter_lpar_parameter_mutex);
-	g_inter_lpar_parameter.assign(parameter.begin(), parameter.end());
-}
-
 void lv1_register_guest_threads(u32 thread0_id, u32 thread1_id)
 {
 	auto& lv1s = g_fxo->get<lv1_state>();
@@ -3687,11 +4371,51 @@ bool lv1_is_guest_os(u64 program_authority_id, u32 program_type)
 	return static_cast<s64>(program_authority_id) == PAID_05 && program_type == KEY_LV2;
 }
 
+// The thread making a hypervisor call: its registers r3 onwards take the results, and it runs on a PPE hardware
+// thread. A thread of the guest operating system that lv1_load_guest_os starts is a ppu_thread with a
+// supervisor; a thread of the GameOS kernel (RPCS3's lv2, lv1_gameos_hypercall) has neither, and the PPE thread it
+// runs on is not modelled.
+struct lv1_caller
+{
+	ppu_thread* ppu; // the guest thread executing the sc, nullptr for the GameOS kernel
+	u64* gpr; // its registers r0..r31
+	u32 hw_thread; // the PPE hardware thread, umax when not modelled
+};
+
+namespace
+{
+	// A call that acts on the calling PPE thread itself (its plugs, its interrupt mask)
+	void require_calling_thread(const lv1_caller& caller, std::string_view call)
+	{
+		if (caller.hw_thread == umax)
+		{
+			fmt::throw_exception("%s: the PPE thread of the GameOS kernel's caller is not modelled", call);
+		}
+	}
+
+	// A call that waits as the guest's thread does, or hands it to the RSX's driver
+	ppu_thread& caller_guest_thread(const lv1_caller& caller, std::string_view call)
+	{
+		if (!caller.ppu || !caller.ppu->supervisor)
+		{
+			fmt::throw_exception("%s from the GameOS kernel is not implemented", call);
+		}
+
+		return *caller.ppu;
+	}
+
+	cpu_thread& caller_cpu(const lv1_caller& caller, std::string_view call)
+	{
+		return caller_guest_thread(caller, call);
+	}
+}
+
 // One hypervisor call: the arguments are in[3] to in[10] (r3 to r10 at the sc), the status goes to r3 and
 // further results to r4 onwards, which are 0 when the call does not set them
-static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
+static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in)
 {
-	const u32 hw_thread = ppu.supervisor->hw_thread;
+	u64* const gpr = caller.gpr;
+	const u32 hw_thread = caller.hw_thread;
 	auto& lv1s = g_fxo->get<lv1_state>();
 
 	switch (code)
@@ -3711,13 +4435,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!vas)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (index >= vas->htab.size() / 2)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -3725,7 +4449,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// have bits 45:51 all set (0x2ed498..0x2ed4a4, 0x2ed634)
 		if ((hpte_r & 0xc000000000000c00) || ((hpte_r & 0x7f000) == 0x7f000 && (hpte_v & hpte_v_large)))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
@@ -3733,7 +4457,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// implements (0x2ed4a8..0x2ed4bc, with 65 from 0x2b9ce8)
 		if (hpte_v >> 49)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
@@ -3749,7 +4473,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (ones >= vas->page_size_count)
 			{
-				ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
+				gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
 				return;
 			}
 
@@ -3758,7 +4482,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (address & ((1ull << page_shift) - 1))
 			{
-				ppu.gpr[3] = lv1_status(LV1_ALIGNMENT_ERROR, 8);
+				gpr[3] = lv1_status(LV1_ALIGNMENT_ERROR, 8);
 				return;
 			}
 		}
@@ -3771,14 +4495,14 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// 0xc000 (0x457e4), so its last four pages are refused this way.
 		if ((hpte_v & hpte_v_valid) && !lpar_page_owned(lv1s, address, 1ull << page_shift))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ACCESS_VIOLATION);
+			gpr[3] = lv1_status(LV1_ACCESS_VIOLATION);
 			return;
 		}
 
 		vas->htab[index * 2] = hpte_v;
 		vas->htab[index * 2 + 1] = hpte_r;
 		g_htab_generation++;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 2:
@@ -3795,13 +4519,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (htab_size > 20)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
 		if (number_of_sizes > 2)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -3811,7 +4535,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (shift != 16 && shift != 20 && shift != 24)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 				return;
 			}
 		}
@@ -3831,9 +4555,9 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.vases.emplace(vas_id, std::move(vas));
 
 		lv1.notice("lv1_construct_virtual_address_space() -> vas_id %u, htab_size 0x%x", vas_id, act_htab_size);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = vas_id;
-		ppu.gpr[5] = act_htab_size;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = vas_id;
+		gpr[5] = act_htab_size;
 		return;
 	}
 	case 7:
@@ -3848,13 +4572,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (vas_id && !lv1s.vases.contains(vas_id))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		lv1s.selected_vas = vas_id;
 		g_htab_generation++;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 9:
@@ -3868,10 +4592,11 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (mode > 1)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
+		ppu_thread& ppu = caller_guest_thread(caller, "lv1_pause");
 		auto& sv = *ppu.supervisor;
 
 		while (!ppu.is_stopped())
@@ -3899,7 +4624,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			thread_ctrl::wait_on(sv.external_pending, 0u, timeout);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 18:
@@ -3912,8 +4637,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.outlets.emplace(outlet, lv1_outlet{.event_port = true});
 
 		lv1.notice("lv1_construct_event_receive_port() -> outlet 0x%x", outlet);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = outlet;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = outlet;
 		return;
 	}
 	case 24:
@@ -3928,12 +4653,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (found == lv1s.outlets.end() || !found->second.event_port)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		raise_outlet(lv1s, found->second);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 26:
@@ -3941,9 +4666,10 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// lv1_detect_pending_interrupts(0) -> the calling thread's plug status (lv1 4.93 0x2eac98, 0x2c3cc8): the
 		// plugs whose connected outlet is raised, masked or not, changing nothing. Anything but 0 is ILLEGAL for
 		// the first argument (0x2ead18).
+		require_calling_thread(caller, "lv1_detect_pending_interrupts");
 		if (in[3] != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
@@ -3952,11 +4678,11 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		for (u32 i = 0; i < 4; i++)
 		{
-			ppu.gpr[4 + i] = irq.status[i];
+			gpr[4 + i] = irq.status[i];
 		}
 
-		lv1.trace("lv1_detect_pending_interrupts() -> 0x%016x 0x%016x 0x%016x 0x%016x", ppu.gpr[4], ppu.gpr[5], ppu.gpr[6], ppu.gpr[7]);
-		ppu.gpr[3] = LV1_SUCCESS;
+		lv1.trace("lv1_detect_pending_interrupts() -> 0x%016x 0x%016x 0x%016x 0x%016x", gpr[4], gpr[5], gpr[6], gpr[7]);
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 27:
@@ -3967,12 +4693,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// argument. lv1 then tells the outlet's listeners (0x2dfd88..0x2dfdc4), which raise it again while their
 		// source still asks: the virtual UART's while a port's bit is set in its bitmap (0x2f118c, the count at
 		// +0x898), a south bridge interrupt's while its device keeps the line up (the interrupt is level).
+		require_calling_thread(caller, "lv1_end_of_interrupt");
 		const u64 plug = in[3];
 		lv1.trace("lv1_end_of_interrupt(plug=%u)", plug);
 
 		if (plug > 255)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
@@ -3982,7 +4709,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (connected == plug_outlets.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -3990,19 +4717,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!outlet.raised)
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE, 1);
+			gpr[3] = lv1_status(LV1_WRONG_STATE, 1);
 			return;
 		}
 
 		outlet.raised = false;
 		set_plug_status(lv1s, hw_thread, static_cast<u32>(plug), false);
 
-		if (!outlet.event_port && outlet_still_asked(lv1s, connected->second))
+		if (outlet.event_port ? event_port_still_asked(lv1s, connected->second) : outlet_still_asked(lv1s, connected->second))
 		{
 			raise_outlet(lv1s, outlet);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 28:
@@ -4012,13 +4739,14 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// ILLEGAL for the first argument, an id that names no outlet NO_ENTRY for the second, an outlet connected
 		// already DUPLICATE for the second and a plug in use DUPLICATE for the first. The plug takes the outlet's
 		// state: pending if it is raised, clear otherwise (0x2dfa94).
+		require_calling_thread(caller, "lv1_connect_irq_plug");
 		const u64 plug = in[3];
 		const u64 outlet = in[4];
 		lv1.notice("lv1_connect_irq_plug(plug=%u, outlet=0x%x) on PPE thread %u", plug, outlet, hw_thread);
 
 		if (plug > 255)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
@@ -4027,13 +4755,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (found == lv1s.outlets.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
 		if (found->second.hw_thread != umax)
 		{
-			ppu.gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY, 2);
 			return;
 		}
 
@@ -4041,14 +4769,257 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!plug_outlets.emplace(static_cast<u32>(plug), outlet).second)
 		{
-			ppu.gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY, 1);
 			return;
 		}
 
 		found->second.hw_thread = hw_thread;
 		found->second.plug = static_cast<u32>(plug);
 		set_plug_status(lv1s, hw_thread, static_cast<u32>(plug), found->second.raised);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 69:
+	{
+		// lv1_get_logical_ppe_id() -> ppe_id (lv1 4.93 0x2e8f38): the id of the partition's logical PU (+72 of the
+		// object the thread runs on)
+		std::lock_guard lock(lv1s.mutex);
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = lv1s.ppe_id;
+		return;
+	}
+	case 11:
+	{
+		// lv1_configure_irq_state_bitmap(ppe_id, thread_id, bitmap) (lv1 4.93 0x2ea35c): gives lv1 64 bytes of the
+		// partition's memory to keep a thread's plug status (+0) and mask (+32) in, as Linux's struct ps3_bmp lays
+		// them out (arch/powerpc/platforms/ps3/interrupt.c). After the logical PU and thread checks: an address not
+		// aligned to 8 bytes is ILLEGAL (0x2ea648, 0x2ea978), one that is not the partition's memory NO_ENTRY
+		// (0x2ce74c, 0x2ea964) and a block that does not lie in one memory region TYPE_MISMATCH (0x2ea688..0x2ea6bc,
+		// 0x2ea950), all for the third argument. lv1 maps the page (0x2e60bc) and points the thread at the block,
+		// copying the status there (0x2e0ba4 -> 0x2c4120).
+		const u64 ppe_id = in[3];
+		const u64 thread_id = in[4];
+		const u64 bitmap = in[5];
+		lv1.notice("lv1_configure_irq_state_bitmap(ppe_id=0x%x, thread_id=%u, bitmap=0x%x)", ppe_id, thread_id, bitmap);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_ppe_thread(lv1s, ppe_id, thread_id))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		// Address 0 takes the status and mask back into lv1 (0x2ea98c), which has not been followed
+		if (!bitmap)
+		{
+			fmt::throw_exception("lv1_configure_irq_state_bitmap(): returning the bitmap to lv1 is not implemented");
+		}
+
+		if (bitmap & 7)
+		{
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			return;
+		}
+
+		if (!partition_memory(lv1s, bitmap, 1))
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+			return;
+		}
+
+		const auto block = partition_memory(lv1s, bitmap, 64);
+
+		if (!block)
+		{
+			gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 4);
+			return;
+		}
+
+		auto& irq = lv1s.irq[thread_id];
+		irq.bitmap = *block;
+
+		for (u32 i = 0; i < 4; i++)
+		{
+			*vm::get_super_ptr<be_t<u64>>(irq.bitmap + i * 8) = irq.status[i];
+		}
+
+		update_external_line(lv1s, static_cast<u32>(thread_id));
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 12:
+	{
+		// lv1_connect_irq_plug_ext(ppe_id, thread_id, plug, outlet, 0) (lv1 4.93 0x2e9da8 -> 0x2e0b8c -> 0x2df968):
+		// connect_irq_plug for a thread the call names. Every argument check answers NO_ENTRY: the logical PU and
+		// thread, a plug above 255 (0x2ea074, third argument), a fifth argument other than 0 (0x2ea07c, fifth) and
+		// an id that names no outlet of the partition (0x2ea18c..0x2ea1f8, fourth). Then 0x2df968's refusals: a
+		// plug in use is WRONG_STATE for the third argument (0x96095a02, 0x2ea2d4), an outlet connected already
+		// WRONG_STATE for the fourth (0x96095a04, 0x2ea2c0).
+		const u64 ppe_id = in[3];
+		const u64 thread_id = in[4];
+		const u64 plug = in[5];
+		const u64 outlet = in[6];
+		lv1.notice("lv1_connect_irq_plug_ext(ppe_id=0x%x, thread_id=%u, plug=%u, outlet=0x%x, 0x%x)", ppe_id, thread_id, plug, outlet, in[7]);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_ppe_thread(lv1s, ppe_id, thread_id))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		if (plug > 255)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+			return;
+		}
+
+		if (in[7] != 0)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 16);
+			return;
+		}
+
+		const auto found = lv1s.outlets.find(outlet);
+
+		if (found == lv1s.outlets.end())
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
+			return;
+		}
+
+		auto& plug_outlets = lv1s.irq[thread_id].plug_outlets;
+
+		if (plug_outlets.contains(static_cast<u32>(plug)))
+		{
+			gpr[3] = lv1_status(LV1_WRONG_STATE, 4);
+			return;
+		}
+
+		if (found->second.hw_thread != umax)
+		{
+			gpr[3] = lv1_status(LV1_WRONG_STATE, 8);
+			return;
+		}
+
+		plug_outlets.emplace(static_cast<u32>(plug), outlet);
+		found->second.hw_thread = static_cast<u32>(thread_id);
+		found->second.plug = static_cast<u32>(plug);
+		set_plug_status(lv1s, static_cast<u32>(thread_id), static_cast<u32>(plug), found->second.raised);
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 17:
+	{
+		// lv1_disconnect_irq_plug_ext(ppe_id, thread_id, plug) (lv1 4.93 0x2e9a74 -> 0x2e0b78 -> 0x2e07c0): takes the
+		// outlet off a plug of the thread and clears the plug's status; the outlet keeps its state. After the
+		// logical PU and thread checks, a plug above 255 is NO_ENTRY (0x2e9d28) and a plug with no outlet
+		// WRONG_STATE (0x96095a04, 0x2e9d80), both for the third argument.
+		const u64 ppe_id = in[3];
+		const u64 thread_id = in[4];
+		const u64 plug = in[5];
+		lv1.notice("lv1_disconnect_irq_plug_ext(ppe_id=0x%x, thread_id=%u, plug=%u)", ppe_id, thread_id, plug);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_ppe_thread(lv1s, ppe_id, thread_id))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		if (plug > 255)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+			return;
+		}
+
+		auto& plug_outlets = lv1s.irq[thread_id].plug_outlets;
+		const auto connected = plug_outlets.find(static_cast<u32>(plug));
+
+		if (connected == plug_outlets.end())
+		{
+			gpr[3] = lv1_status(LV1_WRONG_STATE, 4);
+			return;
+		}
+
+		auto& outlet = lv1s.outlets.at(connected->second);
+		outlet.hw_thread = umax;
+		plug_outlets.erase(connected);
+		set_plug_status(lv1s, static_cast<u32>(thread_id), static_cast<u32>(plug), false);
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 31:
+	{
+		// lv1_did_update_interrupt_mask(ppe_id, thread_id) (lv1 4.93 0x2e9354): the partition changed a thread's
+		// mask in its state bitmap (lv2 4.93 0x7fec, 0x807c, 0x8e54 after writing the mask words). After the logical
+		// PU and thread checks (NO_ENTRY for the first or second argument), the calling thread itself needs nothing
+		// (0x2e9608..0x2e9628): lv1 reads the mask from the bitmap whenever it looks for an interrupt. For another
+		// thread lv1 takes the thread's lock, looks again (0x2c6aec) and signals the hardware thread (0x2c30a4,
+		// 0x2c2d24). The model's condition is computed, not latched, so both come to looking again.
+		const u64 ppe_id = in[3];
+		const u64 thread_id = in[4];
+		lv1.trace("lv1_did_update_interrupt_mask(ppe_id=0x%x, thread_id=%u)", ppe_id, thread_id);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_ppe_thread(lv1s, ppe_id, thread_id))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		update_external_line(lv1s, static_cast<u32>(thread_id));
+		gpr[3] = LV1_SUCCESS;
+		return;
+	}
+	case 30:
+	{
+		// lv1_end_of_interrupt_ext(ppe_id, thread_id, plug) (lv1 4.93 0x2e9710 -> 0x2e0b64 -> 0x2dfea8):
+		// end_of_interrupt for a thread the call names. After the logical PU and thread checks, a plug above 255 is
+		// NO_ENTRY (0x2e99c4); a plug with no outlet and one whose outlet is not raised are both WRONG_STATE
+		// (0x96095a03 and 0x96095a04, 0x2e9a2c), all for the third argument.
+		const u64 ppe_id = in[3];
+		const u64 thread_id = in[4];
+		const u64 plug = in[5];
+		lv1.trace("lv1_end_of_interrupt_ext(ppe_id=0x%x, thread_id=%u, plug=%u)", ppe_id, thread_id, plug);
+
+		std::lock_guard lock(lv1s.mutex);
+
+		if (const u64 status = check_ppe_thread(lv1s, ppe_id, thread_id))
+		{
+			gpr[3] = status;
+			return;
+		}
+
+		if (plug > 255)
+		{
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+			return;
+		}
+
+		const auto& plug_outlets = lv1s.irq[thread_id].plug_outlets;
+		const auto connected = plug_outlets.find(static_cast<u32>(plug));
+
+		if (connected == plug_outlets.end() || !lv1s.outlets.at(connected->second).raised)
+		{
+			gpr[3] = lv1_status(LV1_WRONG_STATE, 4);
+			return;
+		}
+
+		auto& outlet = lv1s.outlets.at(connected->second);
+		outlet.raised = false;
+		set_plug_status(lv1s, static_cast<u32>(thread_id), static_cast<u32>(plug), false);
+
+		if (outlet.event_port ? event_port_still_asked(lv1s, connected->second) : outlet_still_asked(lv1s, connected->second))
+		{
+			raise_outlet(lv1s, outlet);
+		}
+
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 0:
@@ -4067,31 +5038,31 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (size > 0x3fffffffffffffff)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
 		if (page_shift - 12 > 0x31)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
 		if (size & ((1ull << page_shift) - 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
 		if (arg3 > 1)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
 			return;
 		}
 
 		if (flags > 0xf)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
@@ -4108,7 +5079,11 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// APPROXIMATION (lv1.md, "Approximations"): whether that pool has the pages left depends on everything lv1,
 		// its processes and the partition took since the boot, which has not been followed; the allocation
 		// succeeds. ps2_emu's memory card cache (0x10fcc, 17 MB) is this memory.
-		ppu.state += cpu_flag::wait;
+		if (caller.ppu)
+		{
+			caller.ppu->state += cpu_flag::wait;
+		}
+
 		std::unique_lock lock(lv1s.mutex);
 
 		const u32 addr = vm::alloc(static_cast<u32>(size), vm::main, 0x10000);
@@ -4121,12 +5096,16 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		const u64 lpar_addr = lpar_allocate(lv1s, "lv1_allocate_memory()", size);
 		lv1s.memory_regions.emplace(lpar_addr, lv1_state::memory_region{size, addr});
 		lock.unlock();
-		ppu.check_state();
+		if (caller.ppu)
+		{
+			caller.ppu->check_state();
+		}
+
 
 		lv1.notice("lv1_allocate_memory() -> lpar_addr 0x%x", lpar_addr);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = lpar_addr;
-		ppu.gpr[5] = 1;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = lpar_addr;
+		gpr[5] = 1;
 		return;
 	}
 	case 57:
@@ -4143,7 +5122,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (in[3 + i] - 12 > 0x31)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1u << i);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1u << i);
 				return;
 			}
 		}
@@ -4152,7 +5131,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (in[3 + i] > 0x30)
 			{
-				ppu.gpr[3] = lv1_status(LV1_RESOURCE_SHORTAGE);
+				gpr[3] = lv1_status(LV1_RESOURCE_SHORTAGE);
 				return;
 			}
 		}
@@ -4165,7 +5144,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// logical PU's).
 		if (!lv1s.vases.contains(vas_id))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 0x20);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 0x20);
 			return;
 		}
 
@@ -4173,7 +5152,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// seventh argument (0x31a684..0x31a6b4). Only type 0, which ps2_emu.elf asks for, is followed.
 		if (spe_type > 2)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x40);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x40);
 			return;
 		}
 
@@ -4208,13 +5187,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// privilege 2 ones at 0x60000 (0x2fbab0..0x2fbadc), as in the SPE's own register space (Cell BE
 		// Handbook v1.1 Table 3-1). The fourth output is cleared (0x31a68c).
 		lv1.notice("lv1_construct_logical_spe() -> spe_id %u, local store 0x%x, shadow 0x%x, outlets 0x%x, 0x%x, 0x%x", spe_id, lpar_addr, shadow_lpar_addr, spe.outlets[0], spe.outlets[1], spe.outlets[2]);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = lpar_addr + 0x60000;
-		ppu.gpr[5] = lpar_addr + 0x40000;
-		ppu.gpr[6] = lpar_addr;
-		ppu.gpr[7] = 0;
-		ppu.gpr[8] = shadow_lpar_addr;
-		ppu.gpr[9] = spe_id;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = lpar_addr + 0x60000;
+		gpr[5] = lpar_addr + 0x40000;
+		gpr[6] = lpar_addr;
+		gpr[7] = 0;
+		gpr[8] = shadow_lpar_addr;
+		gpr[9] = spe_id;
 		return;
 	}
 	case 207:
@@ -4226,14 +5205,18 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		const u64 resource_id = in[4];
 		lv1.notice("lv1_enable_logical_spe(spe_id=%u, resource_id=%u)", spe_id, resource_id);
 
-		ppu.state += cpu_flag::wait;
+		if (caller.ppu)
+		{
+			caller.ppu->state += cpu_flag::wait;
+		}
+
 		std::unique_lock lock(lv1s.mutex);
 
 		const auto found = lv1s.logical_spes.find(spe_id);
 
 		if (found == lv1s.logical_spes.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4241,7 +5224,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// argument
 		if (found->second.resource_id != umax)
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE, 1);
+			gpr[3] = lv1_status(LV1_WRONG_STATE, 1);
 			return;
 		}
 
@@ -4258,7 +5241,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (resource_id >= spe_resources)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -4274,7 +5257,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (spe.resource_id == resource_id)
 			{
-				ppu.gpr[3] = lv1_status(LV1_BUSY, 2);
+				gpr[3] = lv1_status(LV1_BUSY, 2);
 				return;
 			}
 		}
@@ -4314,8 +5297,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		found->second.spu = spu;
 		lock.unlock();
 
-		ppu.check_state();
-		ppu.gpr[3] = LV1_SUCCESS;
+		if (caller.ppu)
+		{
+			caller.ppu->check_state();
+		}
+
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 61:
@@ -4332,7 +5319,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (int_class > 2)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -4342,7 +5329,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (found == lv1s.logical_spes.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4353,7 +5340,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			found->second.spu->int_ctrl[int_class].mask = found->second.interrupt_masks[int_class];
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 66:
@@ -4373,7 +5360,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (int_class > 2)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -4383,17 +5370,17 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (found == lv1s.logical_spes.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		static constexpr u64 class_masks[3]{0xfffffffefffffff7, umax, umax};
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 
 		if (code == 67)
 		{
-			ppu.gpr[4] = found->second.spu ? found->second.spu->int_ctrl[int_class].stat & class_masks[int_class] : 0;
+			gpr[4] = found->second.spu ? found->second.spu->int_ctrl[int_class].stat & class_masks[int_class] : 0;
 			return;
 		}
 
@@ -4440,25 +5427,25 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (ioas_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (ioif_addr >> 35)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
 		if (io_id > 2047)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
 		if (flags & 0x07fffffffffff000)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 16);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 16);
 			return;
 		}
 
@@ -4471,7 +5458,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				fmt::throw_exception("lv1_put_iopte(): ioid 0, which lv1 lets through when sys.pci.share is set (not determined)");
 			}
 
-			ppu.gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 8);
+			gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 8);
 			return;
 		}
 
@@ -4479,7 +5466,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (segment == lv1s.guest_io_segments.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -4487,7 +5474,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (lpar_addr & (page - 1) || (ioif_addr & 0xfffffff) >= segment->second.size)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -4501,13 +5488,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				lv1s.iopte.erase(ioif_page + i);
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
+			gpr[3] = LV1_SUCCESS;
 			return;
 		}
 
 		if (!lpar_page_owned(lv1s, lpar_addr, 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -4516,7 +5503,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			lv1s.iopte[ioif_page + i] = {lpar_addr + i, io_id};
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 185:
@@ -4552,13 +5539,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (ioas_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (ioif_addr >> 35)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -4566,7 +5553,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (ioif_addr & 0xfffffff || !lv1s.io_segments.contains(ioif_addr >> 28))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -4583,7 +5570,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.guest_io_segments.erase(segment);
 		lv1s.io_segments.erase(ioif_addr >> 28);
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 119:
@@ -4606,19 +5593,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (ioas_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (ioid > 2047)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
 		if (ioid == 1)
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY, 2);
+			gpr[3] = lv1_status(LV1_BUSY, 2);
 			return;
 		}
 
@@ -4634,7 +5621,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// devices, before the guest's (0x22de08 -> 0x2d7d54 -> 0x2d7978, the owner from [r13 - 26600])
 		if (!lv1s.guest_ioids.contains(ioid))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -4643,7 +5630,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.guest_ioids.erase(ioid);
 		lv1s.ioids.erase(ioid);
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 202:
@@ -4660,7 +5647,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (lv1s.vuart_irq_outlet == umax)
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE);
+			gpr[3] = lv1_status(LV1_WRONG_STATE);
 			return;
 		}
 
@@ -4676,7 +5663,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.vuart_irq_outlet = umax;
 		lv1s.vuart_irq_bitmap = 0;
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 54:
@@ -4705,9 +5692,10 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// the calling thread's plugs, a set bit enabling the plug (the exit test at 0xfc4 ands it with the
 		// status); ps2_emu.elf passes one bank per thread (0x3a74, 0x4fd938 + 0x930). A first argument other than
 		// 0 is ILLEGAL (0x2eaac8).
+		require_calling_thread(caller, "lv1_set_interrupt_mask");
 		if (in[3] != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
@@ -4716,13 +5704,21 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		std::lock_guard lock(lv1s.mutex);
 		auto& irq = lv1s.irq[hw_thread];
 
+		// Through the thread's mask pointer (0x2c356c): the bitmap's when the partition gave one
 		for (u32 i = 0; i < 4; i++)
 		{
-			irq.mask[i] = in[4 + i];
+			if (irq.bitmap)
+			{
+				*vm::get_super_ptr<be_t<u64>>(irq.bitmap + 32 + i * 8) = in[4 + i];
+			}
+			else
+			{
+				irq.mask[i] = in[4 + i];
+			}
 		}
 
 		update_external_line(lv1s, hw_thread);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 78:
@@ -4735,7 +5731,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (int_class > 2)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -4745,13 +5741,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (found == lv1s.logical_spes.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		lv1.notice("lv1_get_spe_irq_outlet(spe_id=%u, class=%u) -> outlet 0x%x", spe_id, int_class, found->second.outlets[int_class]);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = found->second.outlets[int_class];
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = found->second.outlets[int_class];
 		return;
 	}
 	case 91:
@@ -4764,7 +5760,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!lpar_id)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4780,15 +5776,15 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		case repo_lookup::found:
 		{
 			lv1.notice("lv1_read_repository_node(1, %s) -> 0x%x, 0x%x", repo_path(keys), v1, v2);
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = v1;
-			ppu.gpr[5] = v2;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = v1;
+			gpr[5] = v2;
 			return;
 		}
 		case repo_lookup::absent:
 		{
 			lv1.notice("lv1_read_repository_node(1, %s) -> no entry", repo_path(keys));
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 0x1e);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 0x1e);
 			return;
 		}
 		case repo_lookup::unknown: break;
@@ -4811,7 +5807,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!vas)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4819,7 +5815,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (entries < index + 4)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
@@ -4834,12 +5830,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		for (u32 i = 0; i < 4; i++)
 		{
-			ppu.gpr[4 + i] = vas->htab[(index + i) * 2];
+			gpr[4 + i] = vas->htab[(index + i) * 2];
 			low_halfwords = low_halfwords << 16 | (vas->htab[(index + i) * 2 + 1] & 0xffff);
 		}
 
-		ppu.gpr[8] = low_halfwords;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[8] = low_halfwords;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 105:
@@ -4850,7 +5846,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// repository), all of them return status 0 from then on and do nothing (0x312784..0x312808).
 		// ps2_emu.elf calls 105 first of all at 0x3c24 with (1, 0, 0, 0x1000, 0x1000, 0, 0).
 		lv1.notice("lv1_undocumented_function_105(0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x, 0x%x)", in[3], in[4], in[5], in[6], in[7], in[8], in[9]);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 107:
@@ -4861,7 +5857,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		const be_t<u64> words[4]{in[5], in[6], in[7], in[8]};
 		const std::string_view text(reinterpret_cast<const char*>(words), std::min<u64>(in[4], sizeof(words)));
 		lv1.notice("lv1_undocumented_function_107(0x%x, 0x%x): \"%s\"", in[3], in[4], text);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 106:
@@ -4869,7 +5865,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// Undocumented; a debug card call like 105 (lv1 4.93 0x312fdc), so on a retail console it returns 0
 		// and does nothing (0x313068..0x31307c). ps2_emu.elf calls it with 1 on its way out (0x3f80).
 		lv1.notice("lv1_undocumented_function_106(0x%x)", in[3]);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 109:
@@ -4877,7 +5873,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// Undocumented; a debug card call like 105 (lv1 4.93 0x31327c), so on a retail console it returns 0
 		// and does nothing. ps2_emu.elf calls it after 107, at 0x3c88, with the argument 1.
 		lv1.notice("lv1_undocumented_function_109(0x%x)", in[3]);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 120:
@@ -4891,7 +5887,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (interrupt_id > 0x3f)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4899,7 +5895,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (lv1s.io_irq_outlets.contains(interrupt_id))
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY, 1);
+			gpr[3] = lv1_status(LV1_BUSY, 1);
 			return;
 		}
 
@@ -4908,8 +5904,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.io_irq_outlets.emplace(interrupt_id, outlet);
 
 		lv1.notice("lv1_construct_io_irq_outlet() -> outlet 0x%x", outlet);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = outlet;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = outlet;
 		return;
 	}
 	case 162:
@@ -4924,7 +5920,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (port > 0xff)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4939,29 +5935,26 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (addr >= 1ull << 62 || !lpar_page_owned(lv1s, addr, 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
-		if (addr >= lv1_guest_region0_size)
-		{
-			fmt::throw_exception("lv1_read_virtual_uart(): a buffer at 0x%x, outside the memory from address 0, is not implemented", addr);
-		}
+		const auto buffer = partition_memory(lv1s, addr, bytes);
 
-		if (bytes > lv1_guest_region0_size - addr)
+		if (!buffer)
 		{
-			ppu.gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 2);
+			gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 2);
 			return;
 		}
 
 		auto& rx = found->second.rx;
 		const u64 count = std::min<u64>(bytes, rx.size());
-		std::copy_n(rx.begin(), count, vm::_ptr<u8>(static_cast<u32>(addr)));
+		std::copy_n(rx.begin(), count, vm::_ptr<u8>(*buffer));
 		rx.erase(rx.begin(), rx.begin() + count);
 
 		vuart_update_interrupt(lv1s, port);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = count;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = count;
 		return;
 	}
 	case 163:
@@ -4973,7 +5966,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (port > 0xff)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -4985,21 +5978,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 
 		// The buffer has to be in the partition's memory (NO_ENTRY for the second argument, 0x2f2c90) and in
-		// one region of ordinary memory (TYPE_MISMATCH for the second, 0x2f2c9c..0x2f2cc0)
+		// one region of ordinary memory (TYPE_MISMATCH for the second, 0x2f2c9c..0x2f2cc0): its memory from
+		// address 0 or a region lv1_allocate_memory gave
 		if (addr >= 1ull << 62 || !lpar_page_owned(lv1s, addr, 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
-		if (addr >= lv1_guest_region0_size)
-		{
-			fmt::throw_exception("lv1_write_virtual_uart(): a buffer at 0x%x, outside the memory from address 0, is not implemented", addr);
-		}
+		const auto buffer = partition_memory(lv1s, addr, bytes);
 
-		if (bytes > lv1_guest_region0_size - addr)
+		if (!buffer)
 		{
-			ppu.gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 2);
+			gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 2);
 			return;
 		}
 
@@ -5013,7 +6004,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// lparmgr reads the packets one after the other: the 4-byte header, then its size field's bytes
 			// (0x8000887c..0x80008890)
 			auto& pending = lv1s.avset_pending;
-			const u8* data = vm::_ptr<const u8>(static_cast<u32>(addr));
+			const u8* data = vm::_ptr<const u8>(*buffer);
 			pending.insert(pending.end(), data, data + bytes);
 
 			while (pending.size() >= 4)
@@ -5029,8 +6020,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				pending.erase(pending.begin(), pending.begin() + total);
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = bytes;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = bytes;
 			return;
 		}
 
@@ -5038,7 +6029,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			// The dispatcher reads a request as its header, then the request size it gives
 			auto& pending = lv1s.dispatcher_pending;
-			const u8* data = vm::_ptr<const u8>(static_cast<u32>(addr));
+			const u8* data = vm::_ptr<const u8>(*buffer);
 			pending.insert(pending.end(), data, data + bytes);
 
 			while (pending.size() >= 16)
@@ -5054,8 +6045,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				pending.erase(pending.begin(), pending.begin() + total);
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = bytes;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = bytes;
 			return;
 		}
 
@@ -5065,14 +6056,14 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			for (u64 i = 0; i < std::min<u64>(bytes, 0x40); i++)
 			{
-				fmt::append(text, "%02x", vm::read8(static_cast<u32>(addr + i)));
+				fmt::append(text, "%02x", vm::read8(static_cast<u32>(*buffer + i)));
 			}
 
 			fmt::throw_exception("lv1_write_virtual_uart(): the peer of port %u is not implemented (0x%x bytes: %s)", port, bytes, text);
 		}
 
 		auto& pending = lv1s.sysmgr_pending;
-		const u8* data = vm::_ptr<const u8>(static_cast<u32>(addr));
+		const u8* data = vm::_ptr<const u8>(*buffer);
 		pending.insert(pending.end(), data, data + bytes);
 
 		while (pending.size() >= 16)
@@ -5088,8 +6079,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			pending.erase(pending.begin(), pending.begin() + 16 + payload_size);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = bytes;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = bytes;
 		return;
 	}
 	case 164:
@@ -5107,7 +6098,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (port > 0xff)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -5128,7 +6119,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (value > 7)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 				return;
 			}
 
@@ -5137,13 +6128,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 		default:
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 		}
 
 		vuart_update_interrupt(lv1s, port);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 165:
@@ -5161,7 +6152,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (port > 0xff)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -5174,7 +6165,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (param > 7)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -5185,6 +6176,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			param == 2 ? std::optional<u64>{vp.interrupt_mask} :
 			param == 3 ? std::optional<u64>{vp.rx_buffer_size} :
 			param == 4 ? std::optional<u64>{vp.rx.size()} :
+			param == 5 ? vp.peer_rx_buffer_size :
+			param == 6 && vp.peer_rx_buffer_size ? std::optional<u64>{0} :
 			param == 7 ? std::optional<u64>{vuart_status(vp)} : std::nullopt;
 
 		if (!value)
@@ -5193,8 +6186,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 
 		lv1.notice("lv1_get_virtual_uart_param(port=%u, param=%u) -> 0x%x", port, param, *value);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = *value;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = *value;
 		return;
 	}
 	case 166:
@@ -5208,27 +6201,25 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// The bitmap has to be in the partition's memory (0x2f28a4, 0x2ce74c), NO_ENTRY for the first argument
 		// otherwise, and in a region of ordinary memory (type 0x3292a4 at +0x48) with its 32 bytes inside
 		// the region, TYPE_MISMATCH otherwise (0x2f2900..0x2f2924); the memory from address 0 is such a
-		// region. What the type of the other regions of the partition is has not been determined.
+		// region. The model takes the regions lv1_allocate_memory gives for such regions too (the GameOS's
+		// kernel keeps the bitmap in one); the type lv1 gives them has not been checked.
 		if (bitmap >= 1ull << 62 || !lpar_page_owned(lv1s, bitmap, 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
-		if (bitmap >= lv1_guest_region0_size)
-		{
-			fmt::throw_exception("lv1_configure_virtual_uart_irq(): a bitmap at 0x%x, outside the memory from address 0, is not implemented", bitmap);
-		}
+		const auto memory = partition_memory(lv1s, bitmap, 0x20);
 
-		if (bitmap + 0x20 > lv1_guest_region0_size)
+		if (!memory)
 		{
-			ppu.gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 1);
+			gpr[3] = lv1_status(LV1_TYPE_MISMATCH, 1);
 			return;
 		}
 
 		// The 32 bytes may not cross a page of the region (0x2f2928..0x2f2944, ILLEGAL for the first argument).
-		// The page size of the memory from address 0 (+0xa0 of the region) has not been determined, but a
-		// bitmap that stays inside a 4 KB page stays inside a page of any size.
+		// The page size of a region (+0xa0) has not been determined for every region, but a bitmap that stays
+		// inside a 4 KB page stays inside a page of any size.
 		if ((bitmap ^ (bitmap + 0x20)) >> 12)
 		{
 			fmt::throw_exception("lv1_configure_virtual_uart_irq(): a bitmap across a 4 KB boundary (0x%x) is not implemented", bitmap);
@@ -5238,7 +6229,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// new object of the partition (0x2f14b0 -> 0x2df6b8).
 		if (lv1s.vuart_irq_outlet != umax)
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE);
+			gpr[3] = lv1_status(LV1_WRONG_STATE);
 			return;
 		}
 
@@ -5251,7 +6242,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// (0x2f15fc..0x2f1620, 0x2f16f4..0x2f1708)
 		for (u32 i = 0; i < 4; i++)
 		{
-			vm::write64(static_cast<u32>(bitmap + i * 8), lv1s.vuart_irq_bits[i]);
+			vm::write64(*memory + i * 8, lv1s.vuart_irq_bits[i]);
 		}
 
 		if (lv1s.vuart_irq_count > 0)
@@ -5260,8 +6251,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 
 		lv1.notice("lv1_configure_virtual_uart_irq() -> outlet 0x%x", outlet);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = outlet;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = outlet;
 		return;
 	}
 	case 170:
@@ -5280,7 +6271,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_sb_device(lv1s, "lv1_open_device", bus_id, dev_id, false))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
@@ -5294,19 +6285,29 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// twice is BUSY; the flags are kept with the opener.
 			// That word ([[dev + 0x90] + 0x930]) is the one at +0x28 of the region table lv1 reads from the device
 			// (0x25bd50), 0 when the device has no table (lv1_disk.h).
-			if (dev_id == 3 && !lv1_disk_table_word())
+			if (dev_id == 3 && !lv1_disk_table_word() && lv1s.laid != gameos_partition_laid && lv1s.laid != 0x1070000001000001)
 			{
-				ppu.gpr[3] = lv1_status(LV1_DENIED_BY_POLICY);
+				gpr[3] = lv1_status(LV1_DENIED_BY_POLICY);
 				return;
 			}
 
 			if (!lv1s.open_devices.emplace(bus_id, dev_id).second)
 			{
-				ppu.gpr[3] = lv1_status(LV1_BUSY);
+				gpr[3] = lv1_status(LV1_BUSY);
 				return;
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
+			lv1s.storage_open_flags[dev_id] = flags;
+			lv1s.storage_events[dev_id] = 0;
+
+			// The storage system object's open (0x259048) is that open followed by a notification session for the
+			// partition, its mask 0 and its cursors at the table's start (0x2c1b88, 0x259204..0x259214)
+			if (dev_id == umax)
+			{
+				lv1s.storage_session.emplace();
+			}
+
+			gpr[3] = LV1_SUCCESS;
 			return;
 		}
 
@@ -5317,7 +6318,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			fmt::throw_exception("lv1_open_device(%u, %u, 0x%x): device already open or flags not investigated", bus_id, dev_id, flags);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 172:
@@ -5335,14 +6336,14 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_sb_device(lv1s, "lv1_map_device_mmio_region", bus_id, dev_id, true))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
 		// The south bridge's Ethernet device is refused (0x2372b8 -> 0x237394, bus 1 only)
 		if (bus_id == 1 && dev_id == 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
@@ -5362,20 +6363,20 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!window_size)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
 		if (!size || size > window_size)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
 		// 4 KB, 64 KB, 1 MB or 16 MB pages (0x228d18..0x228d34)
 		if (page_size != 12 && page_size != 16 && page_size != 20 && page_size != 24)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x10);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x10);
 			return;
 		}
 
@@ -5383,8 +6384,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.io_regions.emplace(lpar_addr, lv1_state::io_region{size, static_cast<u32>(page_size), bus_id, dev_id, bus_addr});
 
 		lv1.notice("lv1_map_device_mmio_region() -> lpar_addr 0x%x", lpar_addr);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = lpar_addr;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = lpar_addr;
 		return;
 	}
 	case 174:
@@ -5403,7 +6404,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (bus_id <= 4 && flags > 3)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x10);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x10);
 			return;
 		}
 
@@ -5411,7 +6412,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_sb_device(lv1s, "lv1_allocate_device_dma_region", bus_id, dev_id, true))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
@@ -5420,19 +6421,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!usb && flags != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_UNSUPPORTED_PARAMETER_VALUE, 0x10);
+			gpr[3] = lv1_status(LV1_UNSUPPORTED_PARAMETER_VALUE, 0x10);
 			return;
 		}
 
 		if (io_pagesize != 12 && io_pagesize != 16 && io_pagesize != 20 && io_pagesize != 24)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
 		if (!io_size || io_size % (1ull << io_pagesize))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
@@ -5451,14 +6452,14 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// RESOURCE_SHORTAGE without an argument bit when all are in use
 		if (pci && std::distance(lv1s.dma_regions.lower_bound({2, 0, 0}), lv1s.dma_regions.lower_bound({3, 0, 0})) >= 16)
 		{
-			ppu.gpr[3] = lv1_status(LV1_RESOURCE_SHORTAGE);
+			gpr[3] = lv1_status(LV1_RESOURCE_SHORTAGE);
 			return;
 		}
 
 		// Above 4 GB lv1 refuses the size (0x22d4d0) without an argument bit
 		if (io_size > 1ull << 32)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
@@ -5490,8 +6491,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.dma_regions.emplace(std::tuple{bus_id, dev_id, dma_addr}, lv1_state::dma_region{io_size, static_cast<u32>(io_pagesize), flags, {}});
 
 		lv1.notice("lv1_allocate_device_dma_region() -> dma_addr 0x%x", dma_addr);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = dma_addr;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = dma_addr;
 		return;
 	}
 	case 176:
@@ -5509,7 +6510,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (bus_id <= 4 && (flags & ~0xf800000000000800))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20);
 			return;
 		}
 
@@ -5517,7 +6518,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_sb_device(lv1s, "lv1_map_device_dma_region", bus_id, dev_id, true))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
@@ -5542,7 +6543,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 
 		region->second.mappings.emplace(dma_addr, lv1_state::dma_mapping{lpar_addr, size, flags});
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 191:
@@ -5562,19 +6563,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (bus_id > 4)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
 		if (bus_id != 1)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (dev_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -5582,35 +6583,35 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!lv1s.open_devices.contains({1, 0}))
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE);
+			gpr[3] = lv1_status(LV1_WRONG_STATE);
 			return;
 		}
 
 		if (in[6] != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
 		if (addr & 7 || !lpar_page_owned(lv1s, addr, 8))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
-		if (addr + 8 > lv1_guest_region0_size)
+		if (addr + 8 > lv1s.region0_size)
 		{
 			fmt::throw_exception("lv1_net_set_interrupt_status_indicator(): an indicator at 0x%x, outside the memory from address 0, is not implemented", addr);
 		}
 
 		if (lv1s.net_status_indicator)
 		{
-			ppu.gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY);
+			gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY);
 			return;
 		}
 
 		lv1s.net_status_indicator = addr;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 248:
@@ -5629,7 +6630,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_storage_request(lv1s, "lv1_storage_send_device_command", dev_id))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
@@ -5640,7 +6641,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (free_tag == requests.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY);
+			gpr[3] = lv1_status(LV1_BUSY);
 			return;
 		}
 
@@ -5659,11 +6660,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				fmt::throw_exception("lv1_storage_send_device_command(): a data buffer at an I/O address (0x%x) is not implemented", databuf);
 			}
 
-			if (databuf + databuf_size > lv1_guest_region0_size)
+			if (!partition_memory(lv1s, databuf, databuf_size))
 			{
-				fmt::throw_exception("lv1_storage_send_device_command(): a data buffer outside the memory from address 0 (0x%x, 0x%x bytes) is not implemented", databuf, databuf_size);
+				fmt::throw_exception("lv1_storage_send_device_command(): a data buffer outside the partition's memory regions (0x%x, 0x%x bytes) is not implemented", databuf, databuf_size);
 			}
 		}
+
+		const u32 data_addr = databuf && databuf_size ? *partition_memory(lv1s, databuf, databuf_size) : 0;
 
 		if (dev_id != 2)
 		{
@@ -5675,13 +6678,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// command block with a size has to be in the partition's memory (0x254484, ILLEGAL otherwise)
 		if (cmd > 0x30 || !((0x102d21e1b0006ull >> cmd) & 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
-		if (cmdbuf_size && cmdbuf + cmdbuf_size > lv1_guest_region0_size)
+		if (cmdbuf_size && !partition_memory(lv1s, cmdbuf, cmdbuf_size))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
@@ -5701,19 +6704,105 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// PlayStation 2 read (0x249c0).
 			if (databuf_size < 8 || !databuf)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 
-			u8* const capacity = vm::_ptr<u8>(static_cast<u32>(databuf));
+			u8* const capacity = vm::_ptr<u8>(data_addr);
 			std::memset(capacity, 0, 8);
 
 			static constexpr u8 read_capacity[12]{0x25};
-			bdvd_start(lv1s, tag, read_capacity, static_cast<u32>(databuf), 8, true);
+			bdvd_start(lv1s, tag, read_capacity, data_addr, 8, true);
 
 			lv1.notice("lv1_storage_send_device_command(): command 0x10 of the ATAPI device as READ CAPACITY (tag %u)", tag);
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = tag;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = tag;
+			return;
+		}
+
+		if (cmd == 0x11)
+		{
+			// Command 0x11 (0x2721b8 table -> 0x27276c): a data buffer of at least 4 bytes, ILLEGAL otherwise
+			// (0x272334); a command block is not looked at. lv1 clears the buffer's first word (0x262484) and has
+			// the drive run an ATAPI packet into 8 bytes of its own (0x26235c -> 0x2685fc): operation code 0x46, GET
+			// CONFIGURATION, RT 0 from feature 0, 8 bytes, the feature header alone. When the packet succeeds, the
+			// completion (0x25ee80) writes the header's current profile (bytes 6..7) as a big-endian word; on a
+			// failure the word stays 0. The request ends with the packet's status. The VSH asks it before it takes
+			// a medium as a PlayStation disc and refuses the medium when the word is 0 or -1 (vsh.elf 0x51f180).
+			if (databuf_size < 4 || !databuf)
+			{
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				return;
+			}
+
+			*vm::_ptr<be_t<u32>>(data_addr) = 0;
+
+			storage_start(lv1s, 2, tag, [&lv1s, data_addr]()
+			{
+				static constexpr std::array<u8, 12> packet{0x46, 0, 0, 0, 0, 0, 0, 0, 8};
+				std::array<u8, 8> reply{};
+				u64 status;
+				{
+					std::lock_guard drive_lock(lv1s.bdvd_mutex);
+					status = lv1_bdvd_packet(lv1s.bdvd, packet, reply.data(), 8, true);
+				}
+
+				if (status == 0)
+				{
+					*vm::_ptr<be_t<u32>>(data_addr) = reply[6] << 8 | reply[7];
+				}
+
+				return status;
+			});
+
+			lv1.notice("lv1_storage_send_device_command(): command 0x11 of the ATAPI device as GET CONFIGURATION (tag %u)", tag);
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = tag;
+			return;
+		}
+
+		if (cmd == 0x1a)
+		{
+			// Command 0x1a (0x2721b8 table -> 0x272990): a data buffer of at least 12 bytes, ILLEGAL otherwise
+			// (0x272334); a command block is not looked at. lv1 clears the buffer's three words (0x25f984..0x25f98c)
+			// and has the drive run an ATAPI packet into 8 bytes of its own (0x25f838 -> 0x2687a8): operation code
+			// 0x4a, GET EVENT STATUS NOTIFICATION, polled (byte 1 = 1), the media class (byte 4 = 0x10), 8 bytes
+			// (byte 8). When the packet succeeds, the completion (0x25ee30) writes the media event descriptor's
+			// fields as words: the event code (byte 4 & 0xf), the medium present (byte 5 bit 1) and the tray open
+			// (byte 5 bit 0); on a failure the words stay 0. The request ends with the packet's status (0x27305c ->
+			// 0x25642c). lv2 sends it when it opens the BD drive (0xabf10).
+			if (databuf_size < 12 || !databuf)
+			{
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				return;
+			}
+
+			std::memset(vm::_ptr<u8>(data_addr), 0, 12);
+
+			storage_start(lv1s, 2, tag, [&lv1s, data_addr]()
+			{
+				static constexpr std::array<u8, 12> packet{0x4a, 1, 0, 0, 0x10, 0, 0, 0, 8};
+				std::array<u8, 8> reply{};
+				u64 status;
+				{
+					std::lock_guard drive_lock(lv1s.bdvd_mutex);
+					status = lv1_bdvd_packet(lv1s.bdvd, packet, reply.data(), 8, true);
+				}
+
+				if (status == 0)
+				{
+					auto* words = vm::_ptr<be_t<u32>>(data_addr);
+					words[0] = reply[4] & 0xf;
+					words[1] = (reply[5] >> 1) & 1;
+					words[2] = reply[5] & 1;
+				}
+
+				return status;
+			});
+
+			lv1.notice("lv1_storage_send_device_command(): command 0x1a of the ATAPI device as GET EVENT STATUS NOTIFICATION (tag %u)", tag);
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = tag;
 			return;
 		}
 
@@ -5731,7 +6820,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			fmt::throw_exception("lv1_storage_send_device_command(): an ATAPI command block of 0x%x bytes is not implemented", cmdbuf_size);
 		}
 
-		const u8* block = vm::_ptr<const u8>(static_cast<u32>(cmdbuf));
+		const u8* block = vm::_ptr<const u8>(*partition_memory(lv1s, cmdbuf, cmdbuf_size));
 		const u32 packet_length = read_from_ptr_unsafe<be_t<u32>>(block, 0x20);
 		const u32 blocks = read_from_ptr_unsafe<be_t<u32>>(block, 0x24);
 		const u32 block_size = read_from_ptr_unsafe<be_t<u32>>(block, 0x28);
@@ -5751,11 +6840,11 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		}
 
 		// The command starts on the drive and the call returns; the drive's interrupt ends it (lv1_storage_thread)
-		bdvd_start(lv1s, tag, std::span<const u8, 12>{block, 12}, static_cast<u32>(databuf), static_cast<u32>(transfer), proto == 1 || (proto == 3 && in_out == 1));
+		bdvd_start(lv1s, tag, std::span<const u8, 12>{block, 12}, data_addr, static_cast<u32>(transfer), proto == 1 || (proto == 3 && in_out == 1));
 
 		lv1.trace("lv1_storage_send_device_command() -> tag %u", tag);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = tag;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = tag;
 		return;
 	}
 	case 245:
@@ -5781,7 +6870,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_storage_request(lv1s, "lv1_storage_read", dev_id))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
+			return;
+		}
+
+		if (dev_id == umax)
+		{
+			gpr[3] = storage_system_request(lv1s, code == 246, start_sector, sector_count, flags, buffer, gpr[4]);
 			return;
 		}
 
@@ -5795,9 +6890,9 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (dev_id == 3)
 		{
-			if (const lv1_result status = lv1_disk_request(ps2_partition_laid, region_id, start_sector, sector_count, flags, code == 246, disk_sector))
+			if (const lv1_result status = lv1_disk_request(lv1s.laid, region_id, start_sector, sector_count, flags, code == 246, disk_sector))
 			{
-				ppu.gpr[3] = lv1_status(status);
+				gpr[3] = lv1_status(status);
 				return;
 			}
 		}
@@ -5807,13 +6902,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (!sectors)
 			{
-				ppu.gpr[3] = lv1_status(LV1_NO_ENTRY);
+				gpr[3] = lv1_status(LV1_NO_ENTRY);
 				return;
 			}
 
 			if (start_sector >= sectors || sector_count > sectors - start_sector || (flags & 0xfffffffe00ffffd9ull))
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 		}
@@ -5823,7 +6918,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (free_tag == requests.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY);
+			gpr[3] = lv1_status(LV1_BUSY);
 			return;
 		}
 
@@ -5836,7 +6931,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		const u64 size = sector_count * 512;
 		u8* data = nullptr;
 
-		if (buffer + size <= lv1_guest_region0_size)
+		if (buffer + size <= lv1s.region0_size)
 		{
 			data = vm::_ptr<u8>(static_cast<u32>(buffer));
 		}
@@ -5887,8 +6982,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			});
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = tag;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = tag;
 		return;
 	}
 	case 249:
@@ -5896,9 +6991,10 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// lv1_storage_get_async_status(dev_id) -> tag, status (lv1 4.93 0x3093ac -> 0x251e9c -> the device's
 		// method +280, 0x255df8, the same for the disk, the BD drive and the flash): the device checks of
 		// check_storage_request, then, of the 16 requests (+0xaa8, 48 bytes each), the lowest-numbered one of the
-		// partition that is done, whose tag and status are returned and which is freed. Without one, a device
-		// event left for the partition as an opener (+0xa28/+0xa68, tag -1); the model's devices post none. Then
-		// NO_ENTRY (ps2_emu asks again, 0xfbed8).
+		// partition that is done, whose tag and status are returned and which is freed. Without one, the device
+		// events left for the partition as an opener that asked for them with flag bit 63 (+0xa28/+0xa68, taken
+		// atomically, 0x256054..0x25609c): tag -1 and the event bits as the status. Then NO_ENTRY (ps2_emu asks
+		// again, 0xfbed8).
 		const u64 dev_id = in[3];
 		lv1.trace("lv1_storage_get_async_status(dev_id=%u)", dev_id);
 
@@ -5906,7 +7002,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_storage_request(lv1s, "lv1_storage_get_async_status", dev_id))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
@@ -5915,13 +7011,21 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (done == requests.end())
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY);
+			if (lv1s.storage_open_flags[dev_id] >> 63 && lv1s.storage_events[dev_id])
+			{
+				gpr[3] = LV1_SUCCESS;
+				gpr[4] = umax;
+				gpr[5] = std::exchange(lv1s.storage_events[dev_id], 0);
+				return;
+			}
+
+			gpr[3] = lv1_status(LV1_NO_ENTRY);
 			return;
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = done - requests.begin();
-		ppu.gpr[5] = (*done)->status;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = done - requests.begin();
+		gpr[5] = (*done)->status;
 		done->reset();
 		return;
 	}
@@ -5940,13 +7044,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_storage_request(lv1s, "lv1_storage_check_async_status", dev_id))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
 		if (tag > 15)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
@@ -5954,12 +7058,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!request || !request->done)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY);
+			gpr[3] = lv1_status(LV1_NO_ENTRY);
 			return;
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = request->status;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = request->status;
 		request.reset();
 		return;
 	}
@@ -5977,19 +7081,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (bus_id > 4)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
 		if (bus_id != 1)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (dev_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -5997,18 +7101,18 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!lv1s.open_devices.contains({1, 0}))
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE);
+			gpr[3] = lv1_status(LV1_WRONG_STATE);
 			return;
 		}
 
 		if (in[6] != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8);
 			return;
 		}
 
 		lv1s.net_interrupt_mask = mask;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 197:
@@ -6027,7 +7131,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (bus_id > 4)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
@@ -6035,7 +7139,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (const u64 status = check_sb_device(lv1s, "lv1_connect_interrupt_event_receive_port", bus_id, dev_id, false))
 		{
-			ppu.gpr[3] = status;
+			gpr[3] = status;
 			return;
 		}
 
@@ -6046,7 +7150,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// (+0x9f0, +0xa30), NO_ENTRY for the third otherwise; a port connected already is BUSY for the fourth
 			if (irq != 0)
 			{
-				ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
+				gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
 				return;
 			}
 
@@ -6054,17 +7158,17 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (found == lv1s.outlets.end() || !found->second.event_port || !lv1s.open_devices.contains({bus_id, dev_id}))
 			{
-				ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+				gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
 				return;
 			}
 
 			if (!lv1s.storage_event_ports.emplace(dev_id, port).second)
 			{
-				ppu.gpr[3] = lv1_status(LV1_BUSY, 8);
+				gpr[3] = lv1_status(LV1_BUSY, 8);
 				return;
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
+			gpr[3] = LV1_SUCCESS;
 			return;
 		}
 
@@ -6075,30 +7179,30 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (irq != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 8);
 			return;
 		}
 
 		if (!lv1s.open_devices.contains({1, 0}))
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY);
+			gpr[3] = lv1_status(LV1_NO_ENTRY);
 			return;
 		}
 
 		if (lv1s.net_event_port)
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY, 8);
+			gpr[3] = lv1_status(LV1_BUSY, 8);
 			return;
 		}
 
 		if (const auto found = lv1s.outlets.find(port); found == lv1s.outlets.end() || !found->second.event_port)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 4);
 			return;
 		}
 
 		lv1s.net_event_port = port;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 194:
@@ -6114,19 +7218,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (bus_id > 4)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1);
 			return;
 		}
 
 		if (bus_id != 1)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (dev_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 2);
 			return;
 		}
 
@@ -6134,13 +7238,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!lv1s.open_devices.contains({1, 0}))
 		{
-			ppu.gpr[3] = lv1_status(LV1_WRONG_STATE);
+			gpr[3] = lv1_status(LV1_WRONG_STATE);
 			return;
 		}
 
 		if (code - 1 > 10)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
@@ -6165,9 +7269,9 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				mac = mac << 8 | byte;
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = mac;
-			ppu.gpr[5] = 0;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = mac;
+			gpr[5] = 0;
 			return;
 		}
 		case 2:
@@ -6182,7 +7286,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// which is no bit (0x244d64..0x244d7c): the call succeeds with no bit set.
 			if (in[6] > 2)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 
@@ -6191,9 +7295,9 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 				fmt::throw_exception("lv1_net_control(2): a link up (RPCS3's network enabled) is not implemented");
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = 0;
-			ppu.gpr[5] = 0;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = 0;
+			gpr[5] = 0;
 			return;
 		}
 		case 4:
@@ -6214,13 +7318,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (!vlan)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 
-			ppu.gpr[3] = LV1_SUCCESS;
-			ppu.gpr[4] = vlan;
-			ppu.gpr[5] = 0;
+			gpr[3] = LV1_SUCCESS;
+			gpr[4] = vlan;
+			gpr[5] = 0;
 			return;
 		}
 		case 7:
@@ -6236,11 +7340,11 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// running (BUSY), which changes nothing for ps2_emu.
 			if (in[6] > 3)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 
-			ppu.gpr[3] = lv1_status(LV1_BUSY);
+			gpr[3] = lv1_status(LV1_BUSY);
 			return;
 		}
 		default: break;
@@ -6265,7 +7369,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (lv1s.gpu_opened)
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY);
+			gpr[3] = lv1_status(LV1_BUSY);
 			return;
 		}
 
@@ -6297,7 +7401,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.gpu_local_units.assign((local_memory_size - local_reserved) >> 20, false);
 
 		lv1s.gpu_opened = true;
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 217:
@@ -6331,7 +7435,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (memory_handle != (0 ^ 0x5a5a5a5a) || !lv1s.gpu_memory_slots[0])
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
@@ -6360,7 +7464,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lock.unlock();
 		lv1_gpu_context context{};
 
-		if (!lv1_gpu_allocate_context(ppu, flags, context))
+		if (!lv1_gpu_allocate_context(caller_cpu(caller, "lv1_gpu_allocate_context"), flags, context))
 		{
 			fmt::throw_exception("lv1_gpu_context_allocate(): the emulator's RSX did not give a context");
 		}
@@ -6373,12 +7477,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lock.unlock();
 
 		lv1.notice("lv1_gpu_context_allocate() -> handle 0x%x, dma_control 0x%x, driver_info 0x%x, reports 0x%x (0x%x)", context_handle, dma_control, driver_info, reports, reports_size);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = context_handle;
-		ppu.gpr[5] = dma_control;
-		ppu.gpr[6] = driver_info;
-		ppu.gpr[7] = reports;
-		ppu.gpr[8] = reports_size;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = context_handle;
+		gpr[5] = dma_control;
+		gpr[6] = driver_info;
+		gpr[7] = reports;
+		gpr[8] = reports_size;
 		return;
 	}
 	case 214:
@@ -6425,7 +7529,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (first == umax)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
@@ -6439,7 +7543,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		// The block is the emulator's RSX's local memory
 		lock.unlock();
-		const u32 local_memory = lv1_gpu_allocate_local_memory(ppu, static_cast<u32>(size));
+		const u32 local_memory = lv1_gpu_allocate_local_memory(caller_cpu(caller, "lv1_gpu_allocate_local_memory"), static_cast<u32>(size));
 
 		if (!local_memory)
 		{
@@ -6451,9 +7555,9 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lock.unlock();
 
 		lv1.notice("lv1_gpu_memory_allocate() -> handle 0x%x, lpar_addr 0x%x", handle, lpar_addr);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = handle;
-		ppu.gpr[5] = lpar_addr;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = handle;
+		gpr[5] = lpar_addr;
 		return;
 	}
 	case 212:
@@ -6492,7 +7596,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (region.gpu_dev_id == gpu_dev_id)
 			{
-				ppu.gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY);
+				gpr[3] = lv1_status(LV1_DUPLICATE_ENTRY);
 				return;
 			}
 		}
@@ -6502,9 +7606,9 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.gpu_regions.emplace(lpar_addr, lv1_state::gpu_region{size, lv1_state::gpu_region_kind::registers, gpu_dev_id, rsx_offset});
 
 		lv1.notice("lv1_gpu_device_map() -> lpar_addr 0x%x, size 0x%x", lpar_addr, size);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = lpar_addr;
-		ppu.gpr[5] = size;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = lpar_addr;
+		gpr[5] = size;
 		return;
 	}
 	case 221:
@@ -6534,13 +7638,13 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (!lv1s.gpu_context_allocated || context_handle != (0 ^ 0x55555555))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
 		if (size % io_page || io % io_page || lpar_addr % io_page || io + size > io_space)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 			return;
 		}
 
@@ -6562,7 +7666,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (mapped)
 		{
-			if (lpar_addr + mapped <= lv1_guest_region0_size)
+			if (lpar_addr + mapped <= lv1s.region0_size)
 			{
 				memory = lpar_addr;
 			}
@@ -6583,12 +7687,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			fmt::throw_exception("lv1_gpu_context_iomap(): the RSX reading partition memory at 0x%x outside the memory from address 0 is not implemented", lpar_addr);
 		}
 
-		if (mapped && lv1_gpu_iomap(ppu, context_id, io, *memory, mapped, flags) != LV1_SUCCESS)
+		if (mapped && lv1_gpu_iomap(caller_cpu(caller, "lv1_gpu_iomap"), context_id, io, *memory, mapped, flags) != LV1_SUCCESS)
 		{
 			fmt::throw_exception("lv1_gpu_context_iomap(): the emulator's RSX did not map 0x%x bytes at I/O offset 0x%x", mapped, io);
 		}
 
-		ppu.gpr[3] = mapped == size ? LV1_SUCCESS : lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+		gpr[3] = mapped == size ? LV1_SUCCESS : lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 		return;
 	}
 	case 222:
@@ -6596,7 +7700,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		// The call Linux does not name and ps2_emu.elf calls "rsx_context_iounmap" (lv1 4.93 0x20ced4): with lv1's
 		// flag 0x363f08 clear it takes the RSX driver's lock, leaves it and succeeds; it maps nothing back.
 		lv1.notice("lv1 hypercall 222(0x%x, 0x%x, 0x%x)", in[3], in[4], in[5]);
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 225:
@@ -6625,7 +7729,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 			if (!lv1s.gpu_context_allocated || context_handle != (0 ^ 0x55555555))
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 
@@ -6640,7 +7744,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			{
 				if (static_cast<u32>(p1) > 1 || static_cast<u32>(p2) - 1 > 3)
 				{
-					ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+					gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 					return;
 				}
 
@@ -6661,7 +7765,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 				if (u64{(bank >> 16) & 0x7fff} << 16 >= lv1s.gpu_memory_size || static_cast<u32>(p1) >= lv1s.gpu_memory_tiles)
 				{
-					ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+					gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 					return;
 				}
 
@@ -6672,12 +7776,12 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			}
 		}
 
-		if (lv1_gpu_context_attribute(ppu, context_id, operation, p1, p2, p3, p4) != LV1_SUCCESS)
+		if (lv1_gpu_context_attribute(caller_cpu(caller, "lv1_gpu_context_attribute"), context_id, operation, p1, p2, p3, p4) != LV1_SUCCESS)
 		{
 			fmt::throw_exception("lv1_gpu_context_attribute(): the emulator's RSX did not take operation 0x%x (0x%x, 0x%x, 0x%x)", operation, p1, p2, p3);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 228:
@@ -6711,7 +7815,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (static_cast<u32>(p1) > 1 || static_cast<u32>(p2) > 1)
 			{
-				ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
+				gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE);
 				return;
 			}
 
@@ -6727,7 +7831,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		{
 			if (p1 > 31 || !((0xc00001c1u >> p1) & 1))
 			{
-				ppu.gpr[3] = lv1_status(LV1_NOT_IMPLEMENTED);
+				gpr[3] = lv1_status(LV1_NOT_IMPLEMENTED);
 				return;
 			}
 
@@ -6738,7 +7842,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			fmt::throw_exception("lv1_gpu_attribute(0x%x, 0x%x, 0x%x) has not been followed", attribute, p1, p2);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
+		gpr[3] = LV1_SUCCESS;
 		return;
 	}
 	case 178:
@@ -6756,22 +7860,22 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		const u64 value = in[9];
 		lv1.notice("lv1_pci_config_%s(bus_id=%u, %u:%u.%u, offset=0x%x, size=%u, value=0x%x)", write ? "write" : "read", bus_id, pci_bus, pci_dev, pci_fun, offset, size, value);
 
-		if (bus_id > 4) { ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1); return; }
-		if (pci_bus > 0xff) { ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2); return; }
-		if (pci_dev > 0xff) { ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4); return; }
-		if (pci_fun > 0xff) { ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8); return; }
-		if (offset > (bus_id == 3 ? 0xfffu : 0xffu)) { ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x10); return; }
-		if (size != 1 && size != 2 && size != 4) { ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20); return; }
+		if (bus_id > 4) { gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 1); return; }
+		if (pci_bus > 0xff) { gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2); return; }
+		if (pci_dev > 0xff) { gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4); return; }
+		if (pci_fun > 0xff) { gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 8); return; }
+		if (offset > (bus_id == 3 ? 0xfffu : 0xffu)) { gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x10); return; }
+		if (size != 1 && size != 2 && size != 4) { gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20); return; }
 
 		if (bus_id == 1 || bus_id == 4)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 1);
+			gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 1);
 			return;
 		}
 
 		if (bus_id != 2 && bus_id != 3)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -6782,20 +7886,20 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (offset & (size - 1))
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20);
 			return;
 		}
 
 		if (write && offset >= 0x10 && offset <= 0x3f)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 0x10);
+			gpr[3] = lv1_status(LV1_ACCESS_VIOLATION, 0x10);
 			return;
 		}
 
 		if (pci_bus != ps2_chip_pci_bus || pci_dev != ps2_chip_pci_dev || pci_fun != ps2_chip_pci_fun)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY);
-			ppu.gpr[4] = write ? 0 : u64{umax};
+			gpr[3] = lv1_status(LV1_NO_ENTRY);
+			gpr[4] = write ? 0 : u64{umax};
 			return;
 		}
 
@@ -6806,7 +7910,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			// The chip's side of a write (the command register at 4, latency at 0xc) is not modelled beyond
 			// keeping the value
 			lv1s.ps2_chip_config_writes[offset] = value;
-			ppu.gpr[3] = LV1_SUCCESS;
+			gpr[3] = LV1_SUCCESS;
 			return;
 		}
 
@@ -6816,8 +7920,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 			fmt::throw_exception("lv1_pci_config_read(): offset 0x%x (%u bytes) of the PS2 chip is not known", offset, size);
 		}
 
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = ps2_chip_pci_id;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = ps2_chip_pci_id;
 		return;
 	}
 	case 116:
@@ -6835,19 +7939,19 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (ioas_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
 		if (seg_size >= 1ull << 35 || seg_size > 1ull << 28)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 2);
 			return;
 		}
 
 		if (io_pagesize != 12 && io_pagesize != 16 && io_pagesize != 20 && io_pagesize != 24)
 		{
-			ppu.gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
+			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 4);
 			return;
 		}
 
@@ -6869,7 +7973,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (segment > 7)
 		{
-			ppu.gpr[3] = lv1_status(LV1_BUSY);
+			gpr[3] = lv1_status(LV1_BUSY);
 			return;
 		}
 
@@ -6877,8 +7981,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.guest_io_segments.emplace(segment << 28, lv1_state::io_segment{seg_size, static_cast<u32>(io_pagesize)});
 
 		lv1.notice("lv1_allocate_io_segment() -> ioif_addr 0x%x", segment << 28);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = segment << 28;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = segment << 28;
 		return;
 	}
 	case 118:
@@ -6893,7 +7997,7 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 
 		if (ioas_id != 0)
 		{
-			ppu.gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
+			gpr[3] = lv1_status(LV1_NO_ENTRY, 1);
 			return;
 		}
 
@@ -6910,8 +8014,8 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 		lv1s.guest_ioids.emplace(ioid);
 
 		lv1.notice("lv1_allocate_ioid() -> ioid %u", ioid);
-		ppu.gpr[3] = LV1_SUCCESS;
-		ppu.gpr[4] = ioid;
+		gpr[3] = LV1_SUCCESS;
+		gpr[4] = ioid;
 		return;
 	}
 	default: break;
@@ -6920,7 +8024,27 @@ static void lv1_call(ppu_thread& ppu, u64 code, const std::array<u64, 11>& in)
 	// A call that has not been investigated is not answered: any value made up here would be read by
 	// the guest as the hypervisor's word.
 	fmt::throw_exception("lv1 hypercall %u is not implemented (r3=0x%x, r4=0x%x, r5=0x%x, r6=0x%x, r7=0x%x, r8=0x%x, r9=0x%x, r10=0x%x, lr=0x%x)",
-		code, in[3], in[4], in[5], in[6], in[7], in[8], in[9], in[10], ppu.lr);
+		code, in[3], in[4], in[5], in[6], in[7], in[8], in[9], in[10], caller.ppu ? caller.ppu->lr : 0);
+}
+
+std::array<u64, 8> lv1_gameos_hypercall(u64 code, std::initializer_list<u64> args)
+{
+	if (args.size() > 8)
+	{
+		fmt::throw_exception("lv1_gameos_hypercall(%u): %u arguments", code, args.size());
+	}
+
+	std::array<u64, 11> in{};
+	std::copy(args.begin(), args.end(), in.begin() + 3);
+
+	// Results the call does not set come back 0, as from lv1_hypercall
+	u64 gpr[32]{};
+	lv1_caller caller{nullptr, gpr, umax};
+	lv1_call(caller, code, in);
+
+	std::array<u64, 8> out;
+	std::copy(gpr + 3, gpr + 11, out.begin());
+	return out;
 }
 
 void lv1_hypercall(ppu_thread& ppu)
@@ -6940,7 +8064,8 @@ void lv1_hypercall(ppu_thread& ppu)
 		ppu.gpr[i] = 0;
 	}
 
-	lv1_call(ppu, code, in);
+	lv1_caller caller{&ppu, ppu.gpr, ppu.supervisor->hw_thread};
+	lv1_call(caller, code, in);
 
 	// The way out (0xfc0..0x107c): lv1 returns with hrfid to the SRR0 and MSR the sc saved, which it leaves in
 	// r11 and r12, and with LR at 0x1028 from its own call to 0x1240. If a raised plug of the thread is
@@ -6972,7 +8097,7 @@ void lv1_hypercall(ppu_thread& ppu)
 
 		for (u32 i = 0; i < 4; i++)
 		{
-			pending |= (irq.status[i] & irq.mask[i]) != 0;
+			pending |= (irq.status[i] & irq.enabled(i)) != 0;
 		}
 	}
 

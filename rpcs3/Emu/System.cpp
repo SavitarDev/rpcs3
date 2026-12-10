@@ -2752,6 +2752,12 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			// operating system of the partition, with no lv2 underneath to load modules or pass arguments.
 			booting_guest_os = IsGuestOs();
 
+			// Anything else runs on the GameOS, the partition whose kernel RPCS3's lv2 stands for
+			if (!booting_guest_os)
+			{
+				lv1_boot_gameos();
+			}
+
 			if (booting_guest_os)
 			{
 				if (!lv1_load_guest_os(ppu_exec, argv[0]))
@@ -4318,15 +4324,21 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				};
 			}
 
-			g_emu_callbacks.on_stop();
-
-			// Always Enable display sleep, not only if it was prevented.
-			g_emu_callbacks.enable_display_sleep(true);
-
-			// Calling Gamemode Exit on Stop
-			if (g_cfg.misc.enable_gamemode)
+			// A swap of partitions is not the console's power-off: lv1 goes on, and so does the run for the frontend
+			if (!m_partition_swap)
 			{
-				g_emu_callbacks.enable_gamemode(false);
+				lv1_power_off();
+
+				g_emu_callbacks.on_stop();
+
+				// Always Enable display sleep, not only if it was prevented.
+				g_emu_callbacks.enable_display_sleep(true);
+
+				// Calling Gamemode Exit on Stop
+				if (g_cfg.misc.enable_gamemode)
+				{
+					g_emu_callbacks.enable_gamemode(false);
+				}
 			}
 
 			if (allow_autoexit)
@@ -4399,6 +4411,42 @@ game_boot_result Emulator::Restart(bool graceful, bool reset_path)
 	}
 
 	return game_boot_result::no_errors;
+}
+
+void Emulator::SwapPartition(const std::string& image)
+{
+	if (m_state == system_state::stopping || IsStopped())
+	{
+		sys_log.error("SwapPartition(): the emulation is stopping or stopped");
+		return;
+	}
+
+	sys_log.notice("lv1 swaps the partition: booting %s", image);
+
+	m_partition_swap = true;
+
+	after_kill_callback = [this, image, old_config = GetUsedConfig(), old_db_config = GetUsedDatabaseConfig()]()
+	{
+		// The image is the next partition's operating system, which takes no arguments
+		argv.clear();
+		envp.clear();
+		data.clear();
+		SetForceBoot(true);
+
+		const auto res = BootGame(image, "", true, cfg_mode::continuous, old_config, old_db_config);
+		m_partition_swap = false;
+
+		if (res != game_boot_result::no_errors)
+		{
+			sys_log.fatal("SwapPartition(): booting %s failed (%s)", image, res);
+			lv1_power_off();
+			g_emu_callbacks.on_stop();
+		}
+	};
+
+	// The run's frontend objects (the game window) are kept for the next partition
+	SetContinuousMode(true);
+	Kill(false);
 }
 
 bool Emulator::Quit(bool force_quit)

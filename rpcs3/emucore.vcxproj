@@ -358,6 +358,7 @@
     <ClCompile Include="Emu\Cell\lv1\lv1_gpu.cpp" />
     <ClCompile Include="Emu\Cell\lv1\ps2_bridge.cpp" />
     <ClCompile Include="Emu\Cell\lv2\sys_sm.cpp" />
+    <ClCompile Include="Emu\Cell\lv2\lv2_lv1.cpp" />
     <ClCompile Include="Emu\Cell\lv2\sys_storage.cpp" />
     <ClCompile Include="Emu\Cell\lv2\sys_uart.cpp" />
     <ClCompile Include="Emu\Cell\lv2\sys_bdemu.cpp" />
@@ -984,6 +985,7 @@
     <ClInclude Include="Emu\Cell\lv1\lv1_gpu.h" />
     <ClInclude Include="Emu\Cell\lv1\ps2_bridge.h" />
     <ClInclude Include="Emu\Cell\lv2\sys_sm.h" />
+    <ClInclude Include="Emu\Cell\lv2\lv2_lv1.h" />
     <ClInclude Include="Emu\Cell\lv2\sys_storage.h" />
     <ClInclude Include="Emu\Cell\lv2\sys_uart.h" />
     <ClInclude Include="Emu\Cell\lv2\sys_bdemu.h" />

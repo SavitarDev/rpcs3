@@ -36,12 +36,13 @@ Under `rpcs3/Emu/Cell/lv1/` unless a path is given:
 | `lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp` | the two USB devices: a DualShock 3 and the Bluetooth module |
 | `lv1_bdvd.h`, `lv1_bdvd.cpp` | the BD drive: its own answers, a host optical drive, a folder, an image |
 | `lv1_iso9660.h`, `lv1_iso9660.cpp` | the ISO 9660 volume a folder is served as; a disc image |
-| `lv1_flash.h`, `lv1_flash.cpp` | the flash's region 2, made from `/dev_flash` |
+| `lv1_flash.h`, `lv1_flash.cpp` | the flash's layout, and its region 2 made from `/dev_flash` |
 | `ps2_bridge.h`, `ps2_bridge.cpp` | the PS2 bridge and the loading of the EE+GS core |
 | `ps2_chip_interface.h` | the interface an EE+GS core implements (MIT) |
 | `rpcs3/Emu/Cell/PPUThread.cpp`, `PPUInterpreter.cpp`, `PPUTranslator.cpp` | the guest's supervisor state, its address translation and interrupts |
 | `rpcs3/Emu/Cell/SPUThread.cpp`, `RawSPUThread.cpp` | logical SPEs on raw SPUs |
 | `rpcs3/Emu/RSX/rsx_methods.cpp` | what ps2_emu's libgcm sends that GameOS titles do not |
+| `rpcs3/Emu/Cell/lv2/lv2_lv1.cpp`, `lv2_lv1.h` | the GameOS (lv2 4.93) on lv1: its interrupt core, the storage event listener, one lv1 wrapper per storage device, the storage manager and the kernel side of the config service, under `sys_storage` |
 
 ## Sources
 
@@ -503,8 +504,10 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
 
 - `configure_virtual_uart_irq(bitmap)` (0x2f2810): the 32-byte bitmap of interrupting ports has to be in the
   partition's memory (NO_ENTRY), in an ordinary memory region with its 32 bytes inside (TYPE_MISMATCH) and
-  within one page (ILLEGAL). The page size of the memory from address 0 is not determined; a bitmap inside
-  a 4 KB page is inside a page of any size, and one across a 4 KB boundary stops. A second call is
+  within one page (ILLEGAL). The memory from address 0 is such a region; the model takes the regions
+  `allocate_memory` gives for such regions too (the GameOS keeps its bitmap in one), without having checked
+  the type lv1 gives them. The page size of a region is not determined; a bitmap inside a 4 KB page is
+  inside a page of any size, and one across a 4 KB boundary stops. A second call is
   WRONG_STATE (0x2f1474). The outlet is a new object of the partition (0x2f14b0 -> 0x2df6b8). lv1 copies its
   own bitmap into the partition's and raises the new outlet if a port's bit is set already (0x2f15fc..0x2f1620,
   0x2f16f4..0x2f1708).
@@ -531,10 +534,14 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
   (0x2f3c0c): port above 255 or absent NO_ENTRY (first), parameter above 7 NO_ENTRY (second). The
   parameters (Linux's names): 0 transmit trigger, 1 receive trigger, 2 interrupt mask (3 bits, ILLEGAL for
   the third argument when setting), 3 receive buffer size, 4 bytes received, 5 and 6 the peer's buffer size
-  and bytes, 7 interrupt status; only 0 to 2 can be set (NO_ENTRY for the second otherwise). The values a
-  port is built with are not determined, so reading 0 to 2 stops until the partition set them.
+  and bytes, 7 interrupt status; only 0 to 2 can be set (NO_ENTRY for the second otherwise). lv1 builds a
+  port with 0 to 2 at 0. Without a peer, 5 and 6 are 0 (0x2f37e4). The peer of port 2 is lparmgr's end, the
+  file `/proc/partitions/N/vuart/2` it opens (0x8001b218); its buffer size is an approximation (see
+  "Approximations") and it holds no bytes, since lparmgr reads what arrives. The peers of the other ports
+  are not modelled, so reading 5 or 6 for them stops.
 - `write_virtual_uart(port, lpar_addr, bytes)` (0x2f2af4): port checks as above; the buffer has to be in
-  the partition's memory (NO_ENTRY, second) and in one ordinary region (TYPE_MISMATCH, second); lv1 copies
+  the partition's memory (NO_ENTRY, second) and in one ordinary region (TYPE_MISMATCH, second; the memory
+  from address 0 or, as for the bitmap, a region `allocate_memory` gave); lv1 copies
   what fits into the peer's receive buffer and returns the count. lparmgr reads port 2 as messages arrive
   (16-byte header, then at most 0x800 bytes of payload, 0x8001b014), so the model takes every byte, one of
   the outcomes the console can give; ps2_emu writes again whatever is not taken.
@@ -544,6 +551,31 @@ lv1's RSX driver (NVIDIA's "cellos" driver inside lv1) is followed as far as the
 The messages carry Linux's `ps3_sys_manager_header`; lparmgr dispatches on the low byte of the service id
 through its table at 0x8003e020 (services above 0x3d go to service 6's handler).
 
+- Service 1, a request (0x8001afc0): with bytes 1 and 2 at 1 and 0, the shutdown of the partition
+  (0x8001da40 -> 0x8001d790; other requests go to 0x8001af6c, which stops). lparmgr takes it from a running
+  partition only (state 2 at +16), tells its thermal and AV settings managers (0x800194d0, not modelled) and
+  sends the partition the **shutdown command**, service 3 with {1, 1} (0x8001aea0), then waits for the
+  response (0xc000d19f). ps2_emu reads port 2 only while it boots (0x1e5ac, 0x1f520..0x1f7cc), so it does not
+  answer; what lparmgr does with a partition that does not answer is not followed, and the model ends the
+  emulation there.
+- Service 2, a response (0x8001a724): a type (byte 4) other than 0 is logged and dropped. While lparmgr waits
+  after its command, the response shuts the partition down (0x8001d3e0, the process call 0x80032c5c) and the
+  state machine destroys it (0x8001d45c) and boots the partition of the next kind (0xc0000570). Kind 2 is the
+  PlayStation 2 partition, of class `SCE_CELLOS_SYSTEM_MGR_PS2` (`PS2_LPAR`) when `sys.hw.config` has bit 8
+  and not bit 61 (0x8001e9d0, the PS2 chips; 0x8001d0c0..0x8001d190 pick the GX and software classes
+  otherwise). The swap happens in the same run (`Emulator::SwapPartition`): the partition's memory, threads and
+  kernel objects are destroyed and `ps2_emu.self` boots in the next one, while lv1 and lparmgr go on. lparmgr's
+  state (next operation and kind, the shutdown command's wait, the inter-lpar parameter, `sys.boot.gos`) is
+  lparmgr's own (`g_lparmgr`), kept from the console's power-on to its power-off (`lv1_power_off`, when the
+  run stops for any other reason). Other kinds stop.
+- Service 5, the next operation (0x8001beac): byte 1 the operation, byte 2 the operating system. For 0x82 lparmgr
+  checks the partition's privileges (+456 of its record; the GameOS class sets 0x03fbf7ee, 0x8001e4cc):
+  operating system 1 needs 4 and 2 needs 8 (0x8001bfdc, 0x8001bfe8; without them, or for another one, "can't
+  boot gos" and 0x80020d78, not followed), 4 with 0x400000 goes to 0x8001bfcc (not followed). An operating
+  system other than the partition's own (+24, 1 for the GameOS) is written to the flash parameter
+  `sys.boot.gos` as os - 1 (0x8001c004 -> 0x80032ad4); then the next operation 0x82 and the kind (os 2 -> 2,
+  4 -> 3, 1 -> 1, else 5; 0x8001c080). No answer. The PlayStation 2 partition's record and the other
+  operations (1, 2, 17, 18, 0x8001bf20) are not followed: the model keeps what it asked for.
 - Service 8, set attributes (0x8001a6b4): the attribute word unmasks the partition's events of four kinds
   (0x80021848); events queued while masked would be sent then, and none of lparmgr's event sources (the
   system controller's buttons and thermal alerts) fires during the boot. No answer. ps2_emu sends 7.
@@ -553,10 +585,24 @@ through its table at 0x8003e020 (services above 0x3d go to service 6's handler).
   them, so it is given once. The parameter is the first 0x4f0 bytes of vsh's PS2 boot parameters
   (`/dev_hdd0/tmp/game/ps2bootparam.dat`, psdevwiki PS2bootparam.dat: clock, product code, title id,
   language, time zone, network, video modes, the XMB's "PS/PS2 Upscaler" at 0x4cc and "Smoothing" at 0x4cd,
-  ...), which vsh passes to `sys_sm_shutdown(0x8202, buffer, 0x4f0)` (vsh 0xd4e24). RPCS3's lv2 now keeps
-  it for lparmgr and reboots into `/dev_flash/ps2emu/ps2_emu.self` (the PS2_LPAR entry of default.spp names
-  `/local_sys0/ps2emu/ps2_emu.self`). ps2_emu only parses a parameter of exactly 0x4f0 bytes
-  (0x1f750); booted directly, without vsh, lparmgr has none and answers with size 0.
+  ...), which vsh passes to `sys_sm_shutdown(0x8202, buffer, 0x4f0)` (vsh 0xd4e24). lv2 (4.93
+  0x800000000000a928) sends it on service 10, sets the next operation from the call's operation (high byte
+  0x82, rebooting the partition; low byte 2, the PS2 emulator) and asks lparmgr to shut the partition down
+  (service 1). lparmgr turns the id into the partition kind (0x8001c080) and boots that kind's class, the
+  `PS2_LPAR` one on a console with the PS2 chips, whose default.spp entry names the image
+  `/local_sys0/ps2emu/ps2_emu.self` (`PS3_LPAR`'s is `/flh/os/lv2_kernel.self`; `/local_sys0` is the flash
+  FAT the GameOS mounts as `/dev_flash`). Service 10 (0x8001b6c0) stores, for types 0 and 1, the length at +2
+  (at most 0x600) from +8 of the packet; type 3 (0x80020b88) stops; other types are dropped. RPCS3's lv2 sends
+  these messages through the model's lv1 (see "The GameOS on lv1"). ps2_emu only parses a parameter of exactly
+  0x4f0 bytes (0x1f750); booted directly, without vsh, lparmgr has none and answers with size 0.
+  The parameter's halfword at +8 is the console's product code (target id), which vsh takes from the PS code
+  (`sys_ss_appliance_info_manager` 0x19004); ps2_emu turns 0x83 to 0x8e into the region of the PS2 BIOS
+  (0x1fa34: 0x83 0, 0x84 1, 0x85 2, ...) and any other value, as on a direct boot, into 0. With a PAL BIOS
+  (0x85) and vsh's HDMI setting, ps2_emu cancels the video input format change of the first 570 fields
+  ("Cancel ChangeVideoInFormat", 0x777e4) and the model shows no BIOS logo (a PAL field); whether a console with a PAL BIOS and HDMI shows it has not
+  been determined. The device type, IDPS
+  and PS code carry the target id of the License Area setting (`sys_ss.cpp`), the region of the emulated
+  console.
 - Service 9, op 2: service 11 with {2, A, B, 0, C (32 bits), D (64 bits)} (0x8001c188). D is +0x60 of
   lparmgr's object for the partition, set only for the GameOS class (0x8001e464) and computed as a boot
   parameter only for "PS3_LPAR" (0x80019754), so 0 for the PS2 partition. ps2_emu keeps only byte 15, as a
@@ -620,7 +666,13 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   0x27187c, the disk type 0, 0x26d9d0), and a vflash device only with one (0x25deb0). Every device has
   `intr` 0 = {2, 0} (0x25254c). The public 3.41 repository dump (a NOR console: 0xff, 0xfe, BD, disk,
   vflash) matches this order. The model's console: 0xff, flash (0xe), BD (5), disk (0), in slot order (see
-  "Approximations"). Other nodes (`blk_size`, `n_blocks`, `port`, `meddling`, `hosttype`, regions) stop.
+  "Approximations"). At boot lv1 writes a placeholder node for each of 7 slots (0x2520a0: id the slot, type
+  0x20, `intr` 0 = {2, 0}, every other value {0, 0xdeadbeef}); a device that registers (0x252f08) writes its
+  id, type, `blk_size`, `n_blocks`, `port` (method +312), `meddling` (+248) and `hosttype` (+304, the type for
+  each class here), and the region probe (0x25b16c) writes `region<K>`.{`id`, `start`, `size`, `crypto`} for
+  the K-th region a partition may see, then `n_regs`. The model's values: the type 0xff device 2048-byte
+  sectors, 0x7fffffff of them, region 0 only; the flash lv1_flash.h's layout; the BD 2048-byte sectors,
+  0x7fffffff, `meddling` 1, region 0 only; the disk its table's regions (`storage_repository_read`).
 - `open_device(4, dev, flags)` (0x2545a4): the partition's LAID decides. A device not yet registered
   opens only for 0x1070000001000001; with no access list (`[[dev + 0x90] + 0x930]`) a disk opens only for
   0x1070000002000001 and 0x1070000001000001 (DENIED_BY_POLICY), other types for anyone. Two partitions can
@@ -657,11 +709,31 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   or CHECK CONDITION with the sense key, ASC and ASCQ in its low 24 bits (Linux `decode_lv1_status`).
   Implemented: MODE SENSE(10) and MODE SELECT(10) of page 0x1a (Power Condition). Command 0x10 (0x272740,
   a data buffer of 8 bytes or more, no command block) has lv1 clear 8 bytes and run READ CAPACITY (packet
-  0x25, 0x2624bc -> 0x268718) into them on the drive.
+  0x25, 0x2624bc -> 0x268718) into them on the drive. Command 0x11 (0x27276c, a data buffer of 4 bytes or
+  more, the command block not read) has lv1 clear the buffer's first word and run GET CONFIGURATION (packet
+  0x46, RT 0 from feature 0, 8 bytes, 0x26235c -> 0x2685fc) into 8 bytes of its own; when it succeeds the
+  completion (0x25ee80) writes the header's current profile (bytes 6..7) as a big-endian word. The VSH asks it
+  before it takes a medium as a PlayStation disc (vsh.elf 0x51f180, refused when 0 or -1).
+- For a disc the model holds (a folder or an image) the drive answers the commands the VSH classifies a medium
+  with, adapted from SavitarDev/rpcs3 disc-stuff (sys_storage): GET CONFIGURATION with Sony's profile 0xff61
+  and, asked alone (RT 1 or 2), vendor feature 0xff40 in the form the VSH accepts (vsh.elf 0x51f9ec..0x51fa28);
+  REPORT KEY of key class 0xe0, format 3, byte 7 = 0, the drive's disc policy for a disc no service has
+  authenticated (see the REPORT KEY entry below); READ
+  TOC format 0, one data track and the lead-out, by address or MSF; READ DISC INFORMATION, a complete read-only
+  disc; READ DISC STRUCTURE of BD media refused with ILLEGAL REQUEST, INCOMPATIBLE MEDIUM INSTALLED.
+- Command 0x1a (0x272990, a data buffer of 12 bytes or more, the command block not read) is the medium poll lv2
+  sends when it opens the drive: lv1 clears the buffer's three words and runs GET EVENT STATUS NOTIFICATION for
+  the media class into 8 bytes of its own (0x25f838 -> 0x2687a8: 0x4a, polled, class 0x10, 8 bytes); when it
+  succeeds the completion (0x25ee30) writes the event code (byte 4 & 0xf), medium present (byte 5 bit 1) and tray
+  open (byte 5 bit 0) as big-endian words. The request ends with the packet's status.
 - `storage_get_async_status(dev) -> tag, status` (0x3093ac -> 0x251e9c -> device method +280, 0x255df8, common
   to the disk, the BD drive and the flash): the device checks, then the partition's lowest-numbered done request
   of the 16 (+0xaa8, 48 bytes each), freed; without one a device event left for the partition as an opener
   (+0xa28/+0xa68, returned with tag -1), which the model's devices never post; then NO_ENTRY.
+- The end of interrupt of a storage device's event receive port (0x2dfc5c) calls the listener the device put on
+  the port when it was connected (0x2555c0 -> 0x253304 -> method +392, 0x253850): the port is raised again while
+  one of the partition's requests is done and not yet taken with `storage_get_async_status`. A request that ends
+  while its port is still latched (lv2's read of the next event, which lv1 answers at once) is reported that way.
 - `storage_check_async_status(dev, tag) -> status` (0x30926c -> 0x255ad8): the same device checks, a tag above
   15 ILLEGAL; a request of the partition that is done gives its status and frees the tag, anything else is
   NO_ENTRY. ps2_emu's CDVD calls it from its interrupt handler (0x222cc) and waits for bit 0x4000 of its event
@@ -878,6 +950,14 @@ on a CECHA01 replaces any of them.
   not been determined; ps2_emu only keeps them and then selects both timers off.
 - **`ss.param.product.mode` is 0xff**: the console's EEPROM flag, "not in product mode" on a retail
   console as the public 3.41 dump shows; ps2_emu only compares it with 0xff (a failed read counts the same).
+- **`sys.hw.config` is 0x110**: the console's hardware configuration word, a loader parameter lv1 also keeps as
+  the repository node `sys.hw.config` (read by lv2's syscall 393, `sys_sm_get_hw_config`). Bits followed: 0x10
+  the BD drive (the VSH opens it only with it, vsh.elf 0x436c14), 0x100 PlayStation 2 hardware with the Emotion
+  Engine and 0x2000000000000000 the Graphics Synthesizer alone (explore_plugin 0xdd9a8 takes a PlayStation 2
+  disc as playable with either and as unsupported, reason 9, otherwise), bit 60 the BD drive's `meddling`
+  (0x2718bc). psdevwiki (PS2 Compatibility) gives a backwards compatible console's word as 0x20000000fffffeff, a
+  Graphics Synthesizer only model, and the CECHA as the one with both chips: the model sets the drive and the
+  Emotion Engine bits and leaves the others 0.
 - **`allocate_memory` succeeds**: lv1 has no limit per partition there (0x2dee58 checks only the arguments).
   With the partition's byte at +152 clear it takes the pages one by one from the memory pool of the
   partition's node (0x2df204: 0x2cdc6c on +80, then 0x2cd870), a buddy allocator (0x2c14bc -> 0x2beaf4) that
@@ -885,6 +965,12 @@ on a CECHA01 replaces any of them.
   depends on everything lv1, its processes and the partition took since the boot, which is not followed. In
   the PS2 mode the GameOS partition does not exist; ps2_emu's memory card cache (17 MB) is the first such
   allocation.
+
+- **The buffer size of lparmgr's end of port 2** (`peer_rx_buffer_size`, 0x800). lparmgr builds the
+  partition's end with 0x800 bytes and opens its own end as `/proc/partitions/N/vuart/2`; how lv1 builds that
+  end (`vuart_file.cc`) is not followed. lv2 reads it (parameter 5) for its transmit trigger, the peer's size -
+  1, and compares it with the peer's bytes (parameter 6, 0) when a transmit interrupt comes; the model's peer
+  takes every byte at once, so the transmit side never waits whatever the size.
 
 ### Defaults the model starts from
 
@@ -930,9 +1016,10 @@ none of them should be read as a description of the console.
 
 ### Storage
 
-- **Flash** (`lv1_flash.cpp`): region 2 is a read-only FAT16 volume made from the emulator's `/dev_flash`. lv1
-  takes the regions from a table on the flash itself (0x25b858, magic 0x0face0ff); that table, the regions'
-  access lists and every other region are not modelled. The region, bounds and flag checks of
+- **Flash** (`lv1_flash.cpp`): region 2 is a read-only FAT16 volume made from the emulator's `/dev_flash`, as
+  large as the region. lv1 takes the regions from a table on the flash itself (0x25b858, magic 0x0face0ff);
+  the model has the table's layout from public facts (`lv1_flash.h`), not the table, the regions' access lists
+  or the contents of every other region. The BD drive's `meddling` follows bit 60 of `sys.hw.config` (1, as in the public dump). The region, bounds and flag checks of
   `lv1_storage_read` follow lv1 (0x308b88 -> 0x254fb8). Its DMA region uses I/O base 7 << 32, the south bridge
   device types 12 and 14 of the type table (0x22d244); the flash's own path was not followed.
 - **BD drive** (`lv1_bdvd.cpp`): packets go to a host optical drive by SCSI pass-through (Windows), whose
@@ -940,6 +1027,16 @@ none of them should be read as a description of the console.
   synthetic ISO 9660 volume whose file placement is the model's (`lv1_iso9660.cpp`). The drive's raw read 0xD1
   (2064-byte DVD data frames, ps2_emu 0x22b78) is put together from READ(10): ID 0x20 and the sector number plus
   0x30000, the IED, CPR_MAI and EDC left 0; a host drive's disc is taken to have one layer.
+  For a disc the model holds: GET CONFIGURATION answers the feature header alone for RT 0 and 1 (the drive's
+  feature list has not been determined; ps2_emu reads only the profile), the 0xff40 descriptor has the bytes the
+  VSH reads and 0 elsewhere (DERIVED WITH PUBLIC FACTS), and READ DISC INFORMATION leaves the lead-in and
+  lead-out addresses 0. A host drive (not Sony's) is not given feature 0xff40 or the REPORT KEY answer.
+  REPORT KEY class 0xe0 format 3 is the drive's disc policy, in byte 7. The Storage Manager (lv1 process 4)
+  reads it the same way (0x80025060) and checks it per service (0x8001e96c): 0 for a disc change (packet 0x5007
+  service 0x43, 0x8001fd94), 2 for a PS3 disc insert (0x5007 service 0x53), 3 for a PS2 disc insert (0x5004
+  service 0x52, 0x80020ac0). It moves from 0 only when the Storage Manager authenticates a disc through the
+  drive's secure channel (sv_iso_spu_module, "HW: not ps3 disc, set policy" at 0x800200c0), so a disc just
+  inserted answers 0. The VSH reads it when it classifies a medium (vsh.elf 0x507650 from 0x500ea4).
 - **Disc image** (`lv1_iso9660.cpp`): the sectors of both layers in order. A second primary volume descriptor
   right after layer 0's volume (its size at byte 80 of the descriptor in sector 16) marks layer 1's start.
   READ DISC STRUCTURE format 0 reports a read-only disc with ECMA-267's values (0x01, 0x02, layers, density)
@@ -948,6 +1045,79 @@ none of them should be read as a description of the console.
   counted from 0x30000 again. The image does not record the track path: two layers are reported with parallel
   track paths (APPROXIMATION, as PCSX2 reports an image). Gran Turismo 4 (SCUS-97328, layer 1 from sector
   1 317 056) boots from an image and plays its demo race, reading layer 1.
+
+### The GameOS on lv1 (`rpcs3/Emu/Cell/lv2/lv2_lv1.cpp`)
+
+lv2 4.93 is read from the decrypted kernel; the addresses are lv2's. Its storage path, as modelled:
+
+- A wrapper per lv1 storage device polls the medium and sends READ CAPACITY and command 0x11; its state changes
+  give events 7, 9, 3 (profile) to the storage manager once the device is registered (0x286a94). The device ids are
+  the ones the manager's start fixes per kind (0x287438). Registration also registers each region as config
+  service 1, data device id | region << 32 (0x281c88), unless region 0's record has +56 set (a BD whose meddling
+  has bit 0 clear).
+- `sys_storage_configure_medium_event` (612) on fd 0 adds a config service listener on service 1 (0x99060). The
+  services already registered are replayed to it, and each gives the manager's own port event 257 (0x27dff0) with
+  the service's data as the device. The VSH answers by opening each region and configuring its handle's port; an
+  open replays event 3 when the device is identified.
+- `get_device_info` (609), `get_device_config` (610) and `report_devices` (611) read the manager: the region
+  records each wrapper fills when the device opens (0xa8e1c, by the device's type), the number of devices and of
+  their regions, and the region ids from the last device registered. Internal errors go through lv2's table
+  (0x27cfe8).
+- `sys_io_buffer_*` (624..627) follow lv2's io buffer (object type 68): blocks rounded up to the alignment, pages
+  of the size the flags select, a free list taken in order and a used list. `async_configure` (605) holds an io
+  buffer for a handle and makes a port on the event queue; `async_send_device_command` (619) finds the used
+  blocks `in` and `out` lie in (0x27e230), keeps the tag with `out`'s configuration and sends the command to the
+  wrapper as a request of type 0 (0xacf40), with the blocks' real addresses. When lv1 ends it, the handle's
+  callback (event 6) sends (tag, status with bit 63 when not 0, 0) on that configuration's port.
+- `sys_ss_disc_access_control` (876) is lv2's getter (0x20000) and setter (0x20001) of a kernel word that starts at
+  0 (*0x474b40). The VSH reads it only for a PlayStation 2 disc's profile (0xff60 / 0xff61) with a drive policy
+  of 2 or 3, and drops the medium when it is 0 (vsh.elf 0x501238 -> 0x501258 -> 0x501038); with it set it goes on
+  to `cellSsDrvPs2DiscInsert` (864, packet 0x5004 service 0x52, which lv2 refuses with 23 while the word is 0,
+  0x22779c; any other service clears it). No 4.93 binary sets it: vsh.elf exports the wrappers as library
+  `sysPs2Disc` (set 0xa84fd3c3, get 0xbb7cd1ae) and nothing imports it or calls 876 with 0x20001 (all vsh
+  modules, sys/internal, sys_init_osd, the PS1/PS2/PSP emulators, bdplayer). With the policy a disc just inserted
+  has (0) the VSH does not take that path: it registers the disc without the authenticated flag, and the XMB
+  shows it as a PlayStation 2 disc when `sys.hw.config` has PlayStation 2 support (syscall 393, explore_plugin
+  0xdd9a8).
+- PROOF OF CONCEPT: the manager's worker thread (*0x479b10), its scheduler (the device's busy queue, 0x2806dc) and
+  the config service's thread (`_cfg_cb_exec`) are not modelled; their jobs, requests and callbacks run at once on
+  the thread that raised them. The kernel side of the config service is kept apart from `sys_config.cpp`'s
+  `lv2_config` (the same lv2 object, 0x974c4), so a `sys_config` listener does not see the storage services.
+  `sys_storage_close` only stops events to the handle. Event 4 of a device stops the emulation (not followed).
+  0x2799bc / 0x279888 (an io buffer's pages given to the device's record and taken back) are not followed, and
+  neither is syscall 876's check of the caller's rights (0x38d8).
+- APPROXIMATION: the port ids `sys_storage_configure_medium_event` and `async_configure` return are the low word of
+  the kernel port object's address on the console; the model numbers its ports from 1. The io buffers' pages
+  come from 1 MB regions taken from `lv1_allocate_memory` (64 KB pages) instead of lv2's page allocator (0x60394),
+  and the process sees them where lv1 put them instead of where lv2 would map them (0x60530): RPCS3's processes
+  have no partition address for their own memory.
+- Not yet through the manager: `read`, `write`, `async_read`, `async_write`, `async_cancel` and the rest are still
+  the emulator's own `sys_storage`.
+
+lv1's storage devices queue requests as lv1 does: a ring of 16 entries per device whose head runs, the others
+waiting in order and started when the running one ends (the BD drive's 0x272be4 / 0x27394c to queue, 0x27305c ->
+0x271ef0 to start the next). A drive that is not ready (holding the head on a timer, 0x272f18) does not occur in
+the model.
+
+Its system manager, as modelled:
+
+- At boot lv2 sets up the virtual UART interrupt (0x17c8c -> 0x17ad0: a 32-byte bitmap in kernel memory,
+  `configure_virtual_uart_irq`, the outlet on a plug with the interrupt thread `_uart_interrupt_handler`) and
+  port 2 (0x264468: parameters 3 and 5 read, the transmit trigger at the peer's size - 1, the receive trigger
+  at the port's size - 1, the mask at 0), then the thread `_sysm_proxy` (0x264b68), which reads a 16-byte
+  header and its payload and dispatches on the service. A read with nothing to take adds the receive bit to
+  the mask and waits for the interrupt (0x16b3c); the interrupt (0x174b8) reads the status, takes the bit out of
+  the mask and wakes the reader. Writes go the same way with the transmit bit (0x16f90).
+- `sys_sm_shutdown` (379, 0xa928): a parameter above 0x600 bytes or an unknown operation is 0x80010002. For
+  0x8201, 0x8202 and 0x8204 the parameter goes to lparmgr as service 10 (type 1, 0x264798), the operation's
+  high and low bytes are kept, and service 1 {1, 1} asks for the shutdown (0x263e98). lparmgr's shutdown command
+  (service 3, type 1, 0x2649cc) is answered with service 5 {2, operation, operating system, 0, 0} (0x263d20) and
+  the response, service 2 with type 0 (0x263d94).
+- Not modelled: `lv1_gpu_attribute(0x203)` at the start of `sys_sm_shutdown` (RPCS3's lv2 drives the RSX
+  itself), the kernel's own shutdown before the answer (0x8a688, 0x8a59c, 0x267a80, the callbacks at 0x363b30),
+  and the messages lv2's boot sends after starting the thread (service 9 ops 2 and 1, service 8 with 0x1f,
+  0x265524..0x26559c), since what lv2 does with lparmgr's answers (0x261a94, 0x261ac0) is not followed. The
+  other services arriving at `_sysm_proxy` (4, 10, 11, 20 and the even ones from 14) stop.
 
 ### USB devices (`lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`)
 

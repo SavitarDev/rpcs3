@@ -349,9 +349,23 @@ namespace
 					nodes[i].entries = make_entries(i);
 			}
 
-			// FAT16 needs at least 4085 clusters
-			const u32 cluster_count = std::max<u32>(next - 2, 4096);
-			ensure(cluster_count < 65525);
+			// The volume is as large as region 2: as many clusters as fit after the boot sector, the two FATs that
+			// map them and the root directory (FAT16 needs 4085 to 65524 of them)
+			const u64 region_sectors = lv1_flash_regions[2].size;
+			const u32 root_sectors = root_entries * 32 / sector_size;
+			u32 cluster_count = static_cast<u32>((region_sectors - 1 - root_sectors) / sectors_per_cluster);
+
+			while (1 + 2 * ((cluster_count + 2) * 2 + sector_size - 1) / sector_size + root_sectors + u64{cluster_count} * sectors_per_cluster > region_sectors)
+			{
+				cluster_count--;
+			}
+
+			ensure(cluster_count >= 4085 && cluster_count < 65525);
+
+			if (next - 2 > cluster_count)
+			{
+				fmt::throw_exception("lv1: %s needs %u clusters of %u bytes, more than the 0x%x sectors of the flash's region 2 hold (%u)", root, next - 2, cluster_size, region_sectors, cluster_count);
+			}
 
 			fat.assign(cluster_count + 2, 0);
 			fat[0] = 0xfff8;
@@ -365,7 +379,7 @@ namespace
 
 			fat_sectors = static_cast<u32>((fat.size() * 2 + sector_size - 1) / sector_size);
 			data_start = 1 + 2 * fat_sectors + root_entries * 32 / sector_size;
-			total_sectors = data_start + u64{cluster_count} * sectors_per_cluster;
+			total_sectors = region_sectors;
 
 			boot.assign(sector_size, 0);
 			const u8 jump[3]{0xeb, 0x3c, 0x90};

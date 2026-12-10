@@ -3,6 +3,10 @@
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Cell/ErrorCodes.h"
 
+#include <memory>
+
+struct lv2_storage_medium_port;
+
 enum Devices : u64
 {
 	ATA_HDD = 0x101000000000007,
@@ -32,6 +36,9 @@ struct lv2_storage
 	const fs::file file;
 	const u64 mode;
 	const u64 flags;
+
+	// The handle's part in lv2's storage manager (lv2_lv1.h): its medium events
+	std::shared_ptr<lv2_storage_medium_port> medium;
 
 	lv2_storage(u64 device_id, fs::file&& file, u64 mode, u64 flags)
 		: device_id(device_id)
@@ -70,7 +77,7 @@ error_code sys_storage_async_cancel();
 error_code sys_storage_get_device_info(u64 device, vm::ptr<StorageDeviceInfo> buffer);
 error_code sys_storage_get_device_config(vm::ptr<u32> storages, vm::ptr<u32> devices);
 error_code sys_storage_report_devices(u32 storages, u32 start, u32 devices, vm::ptr<u64> device_ids);
-error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, u32 c);
+error_code sys_storage_configure_medium_event(u32 fd, u32 equeue_id, vm::ptr<u32> c);
 error_code sys_storage_set_medium_polling_interval();
 error_code sys_storage_create_region();
 error_code sys_storage_delete_region();
