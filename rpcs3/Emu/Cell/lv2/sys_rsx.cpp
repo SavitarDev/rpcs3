@@ -629,6 +629,11 @@ error_code sys_rsx_context_free(ppu_thread& ppu, u32 context_id)
 
 	g_fxo->get<rsx::vblank_thread>() = thread_state::finished;
 
+	// The RSX thread leaves its FIFO loop on cpu_flag::ret and enters on_task() again at once: with the device still
+	// marked running it would bind the old control block again and read it (ctrl->put, ctrl->get) while it is
+	// deallocated below. Marked stopped first, it waits in on_task()'s startup loop for the next context.
+	render->rsx_thread_running = false;
+
 	render->state += cpu_flag::ret;
 	while (render->state & cpu_flag::ret)
 	{
@@ -643,7 +648,6 @@ error_code sys_rsx_context_free(ppu_thread& ppu, u32 context_id)
 		render->ctrl = nullptr;
 	}
 
-	render->rsx_thread_running = false;
 	render->serialized = false;
 
 	fifo_lock.unlock();
