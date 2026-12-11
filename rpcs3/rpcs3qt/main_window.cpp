@@ -2980,7 +2980,7 @@ void main_window::CreateConnects()
 		const QString path_last_game = m_gui_settings->GetValue(gui::fd_insert_disc).toString();
 
 		// A system that reads the BD drive itself takes a disc image into the tray
-		const QString dir_path = lv1_guest_running()
+		const QString dir_path = lv1_guest_running() || Emu.IsVsh()
 			? QFileDialog::getOpenFileName(this, tr("Select Disc Image"), path_last_game, tr("Disc images (*.iso);;All files (*)"))
 			: QFileDialog::getExistingDirectory(this, tr("Select Disc Game Folder"), path_last_game, QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
 

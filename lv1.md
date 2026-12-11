@@ -798,8 +798,14 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   6.6), and the first command after the tray closed other than INQUIRY, REQUEST SENSE, GET EVENT STATUS
   NOTIFICATION and the mode pages gets UNIT ATTENTION, NOT READY TO READY CHANGE (06/28/00). ps2_emu polls the
   media class every second while a game runs (0x24c94) and reads the tray bit (0x24cf4); GTA San Andreas shows
-  its "disc tray is open" message and goes on when the disc is back. lv1 posts no device event for the change, so
-  lv2 on the GameOS does not see it (its answers to a tray that opens, 0xaccb4, have not been followed).
+  its "disc tray is open" message and goes on when the disc is back. The drive tells lv1 of the change through
+  the callback its device registers with its controller (0x2719e8 -> 0x260524, descriptor 0x337878, 0x27192c):
+  device event 1 (0x25481c) for each opener that asked for events, then the device's event receive port is
+  raised. lv2 on the GameOS polls the medium on it: a tray that is open ends the poll with no medium (0xaccb4),
+  the storage manager's events 4 and 8 reach the handles, and the XMB takes the disc away; a disc put back is
+  read again and started as on the console. The tray's contents stay across the boot of the executable the
+  system software starts (ps2_emu for a PS2 disc), as the console's drive is the same; they are forgotten when
+  emulation stops. Eject and Insert Disc act on lv1's drive on the XMB as in a guest.
 
 ### The disk (`lv1_disk.cpp`, `lv1_ufs2.cpp`)
 

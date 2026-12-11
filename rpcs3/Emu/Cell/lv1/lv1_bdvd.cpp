@@ -722,6 +722,32 @@ namespace
 	}
 }
 
+namespace
+{
+	std::mutex s_carried_mutex;
+	std::string s_carried_path;
+	bool s_carried_open = false;
+}
+
+std::string lv1_bdvd_carried_path()
+{
+	std::lock_guard lock(s_carried_mutex);
+	return s_carried_path;
+}
+
+bool lv1_bdvd_carried_tray_open()
+{
+	std::lock_guard lock(s_carried_mutex);
+	return s_carried_open;
+}
+
+void lv1_bdvd_forget_tray()
+{
+	std::lock_guard lock(s_carried_mutex);
+	s_carried_path.clear();
+	s_carried_open = false;
+}
+
 void lv1_bdvd_open_tray(lv1_bdvd& drive)
 {
 	if (drive.tray_open)
@@ -737,6 +763,9 @@ void lv1_bdvd_open_tray(lv1_bdvd& drive)
 	drive.host_checked = true;
 	drive.unit_attention = false;
 	drive.media_event = 3;
+
+	std::lock_guard lock(s_carried_mutex);
+	s_carried_open = true;
 }
 
 void lv1_bdvd_close_tray(lv1_bdvd& drive, std::string path)
@@ -751,6 +780,10 @@ void lv1_bdvd_close_tray(lv1_bdvd& drive, std::string path)
 	drive.host_checked = false;
 	drive.unit_attention = true;
 	drive.media_event = 2;
+
+	std::lock_guard lock(s_carried_mutex);
+	s_carried_path = drive.medium_path;
+	s_carried_open = false;
 }
 
 u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 size, bool to_host)

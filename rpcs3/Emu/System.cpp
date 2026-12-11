@@ -27,6 +27,7 @@
 #include "Emu/Cell/lv2/sys_overlay.h"
 #include "Emu/Cell/lv2/sys_spu.h"
 #include "Emu/Cell/lv1/lv1.h"
+#include "Emu/Cell/lv1/lv1_bdvd.h"
 #include "Emu/Cell/Modules/cellGame.h"
 #include "Emu/Cell/Modules/cellSysutil.h"
 
@@ -2773,6 +2774,13 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 			}
 			else if (ppu_load_exec(ppu_exec, false, m_path, DeserialManager()))
 			{
+				if (IsVsh())
+				{
+					// The system software reads PS2 discs from lv1's BD drive: its tray opens and closes
+					g_emu_callbacks.enable_disc_eject(true);
+					g_emu_callbacks.enable_disc_insert(true);
+				}
+
 				if (g_cfg.core.ppu_debug && had_been_decrypted)
 				{
 					// Auto-dump decrypted binaries if PPU debug is enabled
@@ -4312,6 +4320,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			if (!m_continuous_mode)
 			{
 				unload_iso();
+				lv1_bdvd_forget_tray();
 			}
 
 			initialize_timebased_time(0, true);
@@ -5027,8 +5036,9 @@ void Emulator::EjectDisc()
 		return;
 	}
 
-	// The BD drive's tray opens whatever it holds
-	if (lv1_guest_running())
+	// The BD drive's tray opens whatever it holds: the drive of lv1's model, which the guest operating system and
+	// the system software's PS2 disc read
+	if (lv1_guest_running() || IsVsh())
 	{
 		sys_log.notice("Ejecting disc...");
 		lv1_bdvd_eject();
@@ -5062,7 +5072,7 @@ game_boot_result Emulator::InsertDisc(const std::string& path)
 	sys_log.notice("Inserting disc... (path='%s')", path);
 
 	// The disc goes into the BD drive's tray; what it holds is the drive's to read (lv1_bdvd.cpp)
-	if (lv1_guest_running())
+	if (lv1_guest_running() || IsVsh())
 	{
 		lv1_bdvd_insert(path);
 		return game_boot_result::no_errors;

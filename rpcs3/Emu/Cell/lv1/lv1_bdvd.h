@@ -22,6 +22,13 @@ struct lv1_folder_disc;
 // 9660 volume (lv1_iso9660.h) and the drive answers the commands ps2_emu sends as a drive holding a PlayStation 2
 // DVD; a disc image (an ".iso" file, or a folder holding one and no SYSTEM.CNF) holds the disc in that image, both
 // layers of a disc with two. Otherwise the tray is empty.
+// What the tray holds stays across a boot of the next executable the system software starts (Emulator's continuous
+// mode, the XMB starting a PlayStation 2 disc's ps2_emu): the console's drive is the same. Forgotten when emulation
+// stops for good.
+std::string lv1_bdvd_carried_path();
+bool lv1_bdvd_carried_tray_open();
+void lv1_bdvd_forget_tray();
+
 struct lv1_bdvd
 {
 	// Mode page 0x1a (Power Condition) as MODE SELECT last set it, from byte 2 on: the Idle and Standby bits
@@ -40,10 +47,10 @@ struct lv1_bdvd
 
 	// The host path of the medium the tray holds: /dev_ps2disc's when the drive is first used, then the one a
 	// disc inserted while the system runs came from
-	std::string medium_path;
+	std::string medium_path = lv1_bdvd_carried_path();
 
 	// The tray is open: there is no medium until it closes
-	bool tray_open = false;
+	bool tray_open = lv1_bdvd_carried_tray_open();
 
 	// The media event GET EVENT STATUS NOTIFICATION has not reported yet (MMC-5 Table 125): 2 NewMedia, 3
 	// MediaRemoval, 0 none

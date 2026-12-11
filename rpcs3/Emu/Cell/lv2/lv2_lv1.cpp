@@ -1223,7 +1223,10 @@ namespace
 
 				if (words[2])
 				{
-					fmt::throw_exception("Storage device %u: the tray is open; lv2's answer (0xaccb4) has not been followed", info.dev);
+					// 0xaccb4: the tray is open: no medium, and the poll is over
+					medium_changed(0);
+					poll_pending = false;
+					break;
 				}
 
 				if (medium_state != 2 && medium_state != 3)
@@ -1966,14 +1969,10 @@ namespace
 	}
 
 	// lv2 4.93 0x282070 -> 0x281eb0: the event to the handles opened on the device's region 0, event 3 also kept as
-	// the device's profile (+392). Event 4's own work in 0x282070 (0x282198, per slot) has not been followed.
+	// the device's profile (+392). Events 3 and 4 run under the lock of the wrapper's slot (+88 by the flag,
+	// 0x282198 and 0x282224), which the manager's mutex stands for here.
 	void storage_manager_event_run(lv1_wrapper& w, u32 event, u32 data)
 	{
-		if (event == 4)
-		{
-			fmt::throw_exception("lv2 storage: event 4 of device 0x%x (0x282198) has not been followed", w.device_id);
-		}
-
 		auto& m = g_fxo->get<lv2_storage_manager>();
 		std::vector<std::shared_ptr<lv2_storage_medium_port>> handles;
 		{

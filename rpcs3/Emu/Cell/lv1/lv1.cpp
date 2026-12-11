@@ -4005,19 +4005,46 @@ bool lv1_guest_running()
 	return g_fxo->get<lv1_state>().ppu_ids[0] != 0;
 }
 
+namespace
+{
+	// The BD drive tells lv1 of a change of its tray or medium through the callback its device registers with its
+	// controller at setup (0x2719e8 -> 0x260524: the descriptor 0x337878, 0x27192c), which posts device event 1
+	// (0x25481c): or'd into the events of each opener of the device that asked for them (flag bit 63, +2552; the
+	// events at +2600), then the device's event receive port is raised (0x2df808). lv1_storage_get_async_status
+	// hands the events over with tag -1.
+	void bdvd_post_event(lv1_state& lv1s)
+	{
+		std::lock_guard lock(lv1s.mutex);
+
+		if (!(lv1s.storage_open_flags[2] >> 63))
+		{
+			return;
+		}
+
+		lv1s.storage_events[2] |= 1;
+		raise_storage_port(lv1s, 2);
+	}
+}
+
 void lv1_bdvd_eject()
 {
 	auto& lv1s = g_fxo->get<lv1_state>();
-	std::lock_guard drive_lock(lv1s.bdvd_mutex);
-	lv1_bdvd_open_tray(lv1s.bdvd);
+	{
+		std::lock_guard drive_lock(lv1s.bdvd_mutex);
+		lv1_bdvd_open_tray(lv1s.bdvd);
+	}
+	bdvd_post_event(lv1s);
 }
 
 void lv1_bdvd_insert(const std::string& path)
 {
 	auto& lv1s = g_fxo->get<lv1_state>();
-	std::lock_guard drive_lock(lv1s.bdvd_mutex);
-	lv1_bdvd_open_tray(lv1s.bdvd);
-	lv1_bdvd_close_tray(lv1s.bdvd, path);
+	{
+		std::lock_guard drive_lock(lv1s.bdvd_mutex);
+		lv1_bdvd_open_tray(lv1s.bdvd);
+		lv1_bdvd_close_tray(lv1s.bdvd, path);
+	}
+	bdvd_post_event(lv1s);
 }
 
 std::optional<u32> lv1_memory_address(u64 lpar_addr)
