@@ -69,6 +69,21 @@ namespace
 		u32 player = 0;
 		bool reporting = false; // feature report 0xf4 turned the input reports on
 
+		// The pad is plugged in while the host's pad of its player is connected
+		bool present() const override
+		{
+			std::lock_guard lock(pad::g_pad_mutex);
+			const auto handler = pad::get_pad_thread(true);
+
+			if (!handler)
+			{
+				return false;
+			}
+
+			const auto& pads = handler->GetPads();
+			return player < pads.size() && pads[player] && pads[player]->is_connected();
+		}
+
 		explicit dualshock3(u32 player)
 			: player(player)
 		{

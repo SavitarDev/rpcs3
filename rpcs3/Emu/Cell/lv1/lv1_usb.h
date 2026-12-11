@@ -39,6 +39,9 @@ struct lv1_usb_device
 	// Whether the device has its own power (GET_STATUS, 9.4.5): bus-powered unless it says otherwise
 	virtual bool self_powered() const { return false; }
 
+	// Whether the device is plugged in now: one standing for a host device is there while the host's is
+	virtual bool present() const { return true; }
+
 	// The device a transaction to a function address reaches through this one: this device, or for a hub one
 	// on its downstream ports
 	virtual lv1_usb_device* find(u8 addr) { return address == addr ? this : nullptr; }

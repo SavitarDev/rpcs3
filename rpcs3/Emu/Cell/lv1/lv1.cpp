@@ -2501,12 +2501,15 @@ namespace
 			// internal GL852 hub (psdevwiki GL852), on root port 1: ps2_emu keeps the device on each root port
 			// (0x31378, called per port from 0x37120) and takes the one on port 1 for the internal hub, which it
 			// keeps from the IOP (0x31d60 -> 0x3202c). It gives a device on that hub to the IOP's USB port 1 or
-			// 2 by the parity of its hub port (0x32094: odd ports to the first). A DualShock 3 on hub port 1
-			// plays the emulator's first pad. PROOF OF CONCEPT (lv1_usb_hub.cpp): which hub port the first
-			// front port is wired to is not known.
+			// 2 by the parity of its hub port (0x32094: odd ports to the first). Its pad driver gives a pad the
+			// first free of its eight places as the pad is set up (0x14228..0x14248), so the pads take the
+			// players in the order the hub's ports are scanned. A DualShock 3 on hub port 1 plays the emulator's
+			// first pad and one on hub port 2 its second, each plugged in while the host's pad of that player is
+			// connected. PROOF OF CONCEPT (lv1_usb_hub.cpp): which hub ports the front ports are wired to is not
+			// known.
 			if (dev_id == 1)
 			{
-				lv1_usb_attach(usb, 1, lv1_usb_make_gl852_hub({lv1_usb_make_dualshock3(0), nullptr, nullptr, nullptr}));
+				lv1_usb_attach(usb, 1, lv1_usb_make_gl852_hub({lv1_usb_make_dualshock3(0), lv1_usb_make_dualshock3(1), nullptr, nullptr}));
 			}
 
 			// The internal Bluetooth module: on a root port of controller 2, whose EHCI ps2_emu runs and whose

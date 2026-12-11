@@ -15,7 +15,7 @@ LOG_CHANNEL(lv1_usb);
 //
 // PROOF OF CONCEPT: the GL852's descriptors are not public. The vendor is Genesys Logic's, 05e3; the product id,
 // the release number, the hub's characteristics (power switching and over-current protection per port), its
-// power-on to power-good time and its current are made up, as is which downstream port the first front port is.
+// power-on to power-good time and its current are made up, as is which downstream ports the front ports are.
 namespace
 {
 	const std::vector<u8> s_device_descriptor
@@ -126,6 +126,38 @@ namespace
 			return nullptr;
 		}
 
+		// A powered port follows its device being plugged in or pulled out (11.24.2.7.1.1): a device pulled out
+		// leaves the port disabled, and either sets C_PORT_CONNECTION
+		void update_connections()
+		{
+			for (port& p : m_ports)
+			{
+				if (!(p.status & port_power))
+				{
+					continue;
+				}
+
+				const bool present = p.device && p.device->present();
+
+				if (present == !!(p.status & port_connection))
+				{
+					continue;
+				}
+
+				if (present)
+				{
+					p.status |= port_connection;
+				}
+				else
+				{
+					p.status &= ~(port_connection | port_enable | port_suspend);
+					p.device->reset();
+				}
+
+				p.change |= port_connection;
+			}
+		}
+
 		// The status change endpoint (11.12.4): bit n for a change on port n, bit 0 for the hub's own (none)
 		result transfer(u8 endpoint, std::vector<u8>& data, u32) override
 		{
@@ -133,6 +165,8 @@ namespace
 			{
 				return result::stall;
 			}
+
+			update_connections();
 
 			u8 bitmap = 0;
 
@@ -219,7 +253,7 @@ namespace
 				case feature_port_power:
 				{
 					// A powered port shows the device plugged into it (11.24.2.7.1.1)
-					if (!(p.status & port_power) && p.device)
+					if (!(p.status & port_power) && p.device && p.device->present())
 					{
 						p.status |= port_connection;
 						p.change |= port_connection;
@@ -234,6 +268,7 @@ namespace
 					// the model's reset takes no time
 					if (p.status & port_connection)
 					{
+						// The device is the one plugged in: the port has a connection
 						p.device->reset();
 						p.status = (p.status & ~(port_reset | port_suspend)) | port_enable;
 						p.change |= port_reset;

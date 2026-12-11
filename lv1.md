@@ -892,7 +892,7 @@ and descriptors (the Linux PS3 glue):
 - Device DMA reaches the partition's memory through the DMA regions and mappings lv1 keeps
   (`lv1_map_device_dma_region`), from the thread's own view of the memory.
 - Three devices are attached, all proofs of concept (see "Proof of concept"): the internal hub on controller 1
-  with a DualShock 3 behind it, and the internal Bluetooth module on controller 2.
+  with two DualShock 3 pads behind it, and the internal Bluetooth module on controller 2.
 
 ## Not determined yet (the emulation stops there)
 
@@ -1193,8 +1193,11 @@ Its system manager, as modelled:
   repeating transactions to the device on an enabled port. It reports itself self-powered: ps2_emu's power
   check (0x3e72c -> 0x33e5c) fails `sceUsbdSetConfiguration` with -20 for a 500 mA device behind a
   bus-powered hub. Its descriptors are made up but for Genesys Logic's vendor id, 05e3.
-- A **DualShock 3** (054c:0268) sits on port 1 of the internal hub; which hub port the first front port is
-  wired to is not known. Its descriptors and input report are the public ones; feature report 0x01 is `01 04 00 0b 0c`
+- Two **DualShock 3** pads (054c:0268) sit on ports 1 and 2 of the internal hub, each plugged in while the host's
+  pad of its player (1 and 2) is connected: a hub port follows its device coming and going (C_PORT_CONNECTION).
+  ps2_emu's pad driver gives a pad the first free of its eight places as it sets it up (0x14228..0x14248), so the
+  pads take the players in the order the hub's ports come up, and it lights the pad's LED of that player. Which
+  hub ports the front ports are wired to is not known. Its descriptors and input report are the public ones; feature report 0x01 is `01 04 00 0b 0c`
   and zeroes, 0xf2 carries a made-up Bluetooth address, GET_REPORT of output report 1 is answered with the
   input report. The status bytes are those of a wired pad, charging or charged as the host's pad reports its
   battery (hid-sony's `sixaxis_raw_event`), and the motion sensors (bytes 41..48, most significant byte first)
