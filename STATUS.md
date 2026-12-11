@@ -139,8 +139,13 @@ them on their own threads 0 to 3 ms.
 Most of the host threads that show as busy are waiting in a loop, as their code does on the console: ps2_emu's
 IOP thread between the slices of its core (its scheduler's count goes on at the same rate whether the scheduler
 is interpreted or compiled), an SPE program's idle loop, the RSX waiting for a semaphore and PCSX2's rasterizer
-threads. Between the game and the screen the GS's fields wait about 22 ms in the video input before they begin
-(`lv1.md`, "Video input"); the pad is read every 1 to 3 ms.
+threads. Between the game and the screen the GS's fields wait 3 to 5 ms in the video input before they begin
+(`lv1.md`, "Video input"), and the screen shows a field some 29 ms after the core hands it over (the field's own
+16.7 ms, then ps2_emu's next flip); the pad is read every 1 to 3 ms and reaches the EE within a vertical blank.
+Grand Theft Auto: San Andreas then takes about 150 ms from the EE having a button to the GS putting out a frame
+that shows it (Select's camera change), at its 30 frames a second; the model's own steps in between (the EE kept to
+the host's clock, the GS's and the PCRTC's threads) take under 5 ms, and how long a console takes has not been
+measured.
 
 ## Open problems
 

@@ -4299,14 +4299,18 @@ void lv1_video_in_field(const u32* pixels, u32 width, u32 lines, u32 pitch, u32 
 			interlaced, width, lines, x0, y0);
 	}
 
+	const u64 now = get_system_time();
 	vin.pending.push_back(std::move(f));
-	video_in_advance(vin, get_system_time());
+	video_in_advance(vin, now);
 
 	// On the console the GS's signal is the field the GS puts out now; the queue only takes up the host's jitter.
 	// The core and the grid run at the same rate, so fields that piled up (the EE catching up after a slow stretch
-	// of the host) would stay queued for good, each one a field of delay between the game and the screen: with
-	// more than one field waiting besides the newest, the oldest two go, so that the parities still alternate.
-	while (vin.pending.size() > 2)
+	// of the host) would stay queued for good, each one a field of delay between the game and the screen. A field
+	// that has waited a whole field without beginning, with another behind it, is such a pile: the oldest two go, so
+	// that the parities still alternate (the field shown lasts until the next one begins). Keeping up to two fields
+	// waiting held one field back for good after a single slow stretch: Grand Theft Auto: San Andreas's fields then
+	// began 31 ms after they came, and now 3 to 5 ms after.
+	while (vin.pending.size() > 2 || (vin.pending.size() == 2 && now - vin.pending.front().arrival > video_in_fields_us(vin.timing, 1)))
 	{
 		vin.pending.pop_front();
 		vin.pending.pop_front();

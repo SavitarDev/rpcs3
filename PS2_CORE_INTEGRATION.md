@@ -239,8 +239,8 @@ line counter and parity, which ps2_emu polls, follow them. ps2_emu's display loo
 set to "PS3 Native" at 59.94 Hz), a clock of the same rate, and the signal is put half a field away from it, an
 approximation (see lv1.md, "Video input"); the display's vertical blank follows the rate of the video mode
 ps2_emu sets. The model queues the core's fields only to take up the host's jitter: with more than one waiting
-besides the newest, the oldest two go (in pairs, so that the parities still alternate), and a field waits about
-22 ms before it begins. A core that hands its fields over in bursts loses fields rather than adding delay
+besides the newest, or one that has waited a whole field with another behind it, the oldest two go (in pairs,
+so that the parities still alternate), and a field waits 3 to 5 ms before it begins. A core that hands its fields over in bursts loses fields rather than adding delay
 between the game and the screen. A core cannot fix any of this from its side; give the signal, the right
 `field` and the format.
 
