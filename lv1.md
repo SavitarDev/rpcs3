@@ -44,6 +44,16 @@ Under `rpcs3/Emu/Cell/lv1/` unless a path is given:
 | `rpcs3/Emu/RSX/rsx_methods.cpp` | what ps2_emu's libgcm sends that GameOS titles do not |
 | `rpcs3/Emu/Cell/lv2/lv2_lv1.cpp`, `lv2_lv1.h` | the GameOS (lv2 4.93) on lv1: its interrupt core, the storage event listener, one lv1 wrapper per storage device, the storage manager and the kernel side of the config service, under `sys_storage` |
 
+## The EE+GS core
+
+The PS2 bridge puts the Emotion Engine and the Graphics Synthesizer behind it into a separate library,
+`ps2_chip.dll`, loaded from the emulator's folder when the bridge is first enabled. Any core that exports the
+functions of `ps2_chip_interface.h` (MIT) with its interface version can be that library; the interface describes
+the hardware at the bridge (the memory it reaches, its registers, its interrupts and the GS's video signal), not
+any implementation. The library is not part of this repository and is not distributed with the emulator: a core
+is built and released on its own, under its own licence. Without it the bridge has nothing behind it and the
+PS2 mode does not start.
+
 ## Sources
 
 Every followed answer is taken from one of these sources, cited in the code comments:
