@@ -1256,8 +1256,11 @@ ps2_emu's IOP.
   from RSX register 0x80100: DMA channels 0..9 at 0x210 + 0x20 * n (KICK, SOURCE, DEST, DMASIZE), the
   serial outputs' control at 0x6004 and the S/PDIF outputs' at 0x7200 and 0x7400. ps2_emu's requests all have
   EVENT ALWAYS (others stop), DEST target 1 (the FIFO) and a SOURCE target 3 that Linux does not name, read as
-  an I/O address (an inference). What is still the model's: the sample layout (8 channels, blocks of 64 frames,
-  16-bit big-endian, 48 kHz) and the silent buffer at I/O 0x20004200, read from what the SPU2 program sends;
+  an I/O address (an inference). The sample size and frequency are the console's: ps2_emu's audio mode packets (Linux's
+  ps3av_pkt_audio_mode, PS3AV_CID_AUDIO_MODE) ask each port for two channels of 16-bit PCM at 48 kHz from
+  the serial outputs, and serial output 0's AO_3WCTRL ASODB is 16 bits; other settings stop with "not
+  followed". The clocks it sets (AO_MCTRL 0x23005000, AO_3WMCTRL 0xf0400100, divider 8) have no known
+  frequencies. What is still the model's: the sample layout (8 channels, blocks of 64 frames, big-endian) and the silent buffer at I/O 0x20004200, read from what the SPU2 program sends;
   only serial output 0 is played, an S/PDIF request is over at once; a request's KICK bit is kept for the time
   its samples take; an output runs (ASORUN, SPORUN) as soon as it is enabled; the program is told of each
   buffer the FIFO takes with signal notification 2 = 0x101, one every 256 frames of real time from when a buffer

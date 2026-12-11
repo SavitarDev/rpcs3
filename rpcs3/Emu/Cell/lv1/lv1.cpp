@@ -1970,6 +1970,25 @@ namespace
 			const u8 output = packet[8];
 			const u32 fs = read_from_ptr<be_t<u32>>(packet, 20);
 			const bool output_ok = output == 0 || output == 1 || output == 0x10 || output == 0x20 || output == 0x21;
+
+			// The packet is Linux's ps3av_pkt_audio_mode (PS3AV_CID_AUDIO_MODE): the channels at +16 (0 for two), the
+			// sampling frequency at +20 (3 for 48 kHz), the sample size at +24 (1 for 16 bits), the format at +28 (1
+			// for PCM) and the source at +32 (0 the serial outputs). ps2_emu sends two channels of 16-bit PCM at 48
+			// kHz from the serial outputs to each port (0x00, 0x10, 0x20), what lv1_audio_out plays; any other
+			// setting has not been followed.
+			if (output_ok && fs - 2 <= 5)
+			{
+				const u32 channels = read_from_ptr<be_t<u32>>(packet, 16);
+				const u32 bits = read_from_ptr<be_t<u32>>(packet, 24);
+				const u32 format = read_from_ptr<be_t<u32>>(packet, 28);
+				const u32 source = read_from_ptr<be_t<u32>>(packet, 32);
+
+				if (channels != 0 || fs != 3 || bits != 1 || format != 1 || source != 0)
+				{
+					fmt::throw_exception("AV settings: audio mode of port 0x%x with channels %u, frequency %u, sample size %u, format %u, source %u has not been followed", output, channels, fs, bits, format, source);
+				}
+			}
+
 			avset_send(lv1s, cid, output_ok && fs - 2 <= 5 ? 0 : 17);
 			return;
 		}
@@ -2803,12 +2822,19 @@ namespace
 			return bytes;
 		}
 
-		// Open the emulator's audio backend for 16-bit stereo at 48 kHz, once
-		void open()
+		// Open the emulator's audio backend for 16-bit stereo at 48 kHz, once. Serial output 0's data size is the
+		// block's AO_3WCTRL(0) (0x6200) ASODB, bits 8..9 (Linux snd_ps3_reg.h: 0 for 16 bits), which ps2_emu leaves
+		// at 0; another size has not been followed.
+		void open(u32 control)
 		{
 			if (backend || backend_failed)
 			{
 				return;
+			}
+
+			if ((control >> 8) & 3)
+			{
+				fmt::throw_exception("Audio: serial output 0 with data size %u (AO_3WCTRL 0x%08x) has not been followed", (control >> 8) & 3, control);
 			}
 
 			backend = g_emu_callbacks.get_audio();
@@ -3022,7 +3048,7 @@ namespace
 		std::vector<u8> pcm(bytes);
 		const bool sound = source != lv1_audio_out::silent_source && lv1_io_read(lv1s, source, pcm.data(), bytes);
 
-		out.open();
+		out.open(lv1s.gpu_registers[audio_block + 0x6200]);
 
 		std::lock_guard lock(out.mutex);
 
@@ -3392,6 +3418,9 @@ namespace
 		// PROOF OF CONCEPT: the outputs and their clocks are not modelled; an output runs as soon as it is enabled.
 		if (reg == audio_block + 0x6004)
 		{
+			// The clocks ps2_emu sets (AO_MCTRL 0x23005000, AO_3WMCTRL 0xf0400100: both master clocks enabled, the
+			// serial outputs' sampling rate divider 8) are the block's for the frequency of the audio mode packet
+			// (48 kHz); what each clock's frequency is has not been determined.
 			value = (value & ~0xf000u) | ((value >> 16) & 0xf000);
 		}
 		else if (reg == audio_block + 0x7200 || reg == audio_block + 0x7400)
