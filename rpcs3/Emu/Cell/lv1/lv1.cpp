@@ -52,27 +52,29 @@ namespace
 	// The LAID of the GameOS partition (lv1_disk.cpp)
 	constexpr u64 gameos_partition_laid = 0x1070000002000001;
 
-	// APPROXIMATION (lv1.md, "Approximations"): the south bridge revision
-	// register lv1 reads at boot (0x24000087000, 0x22c66c) has not been determined for a CECHA01. The model
-	// uses the revision word of the public 3.41 GameOS repository dump (psdevwiki Repository_Nodes, bus1.id,
-	// platform "CokF10", console model unknown), whose chip type (bits 24..29) is 3.
-	constexpr u64 sb_revision_approximation = 0x3000103;
+	// The south bridge revision register lv1 reads at boot (0x24000087000, 0x22c66c): a CECHA01's COK-001 board
+	// has the SPIDER DX 3.1 (CXD2973GB), revision 0x031, whose word is 0x01000302 (psdevwiki South_Bridge,
+	// "Revisions"; the table's word for the SX 1.2 is the one the public 3.41 repository dump has as bus1.id).
+	// Its chip type (bits 24..29) is 1.
+	constexpr u64 sb_revision = 0x01000302;
 
 	// The ioids of I/O address space 0 in use when the guest starts: lv1 reserves 0 and 1 when it creates the
 	// space (0x2d91e4..0x2d92b0), and every south bridge device it creates takes the lowest free one (0x22de08)
-	// except device 6 and the type 0x10 device (0x22ddf4, 0x22ddf8). With chip type 3 or 4 lv1 creates devices
-	// 0 to 4, 7, 0xc and 9, and device 6 as well for type 3 (0x3a9914..0x3a9cec): eight ioids.
+	// except device 6 and the type 0x10 device (0x22ddf4, 0x22ddf8, made by 0x3a9718). With chip type 1 lv1
+	// creates devices 0 to 7, 0xa, 0xd (type 0x10), 9 and 0xb (0x3a9914..0x3a9d54, 0x3a9dc0..0x3a9e44): ten
+	// ioids. (With chip type 3 or 4 it creates 0 to 4, 7, 0xc and 9, and 6 as well for type 3.)
 	// The PS2 chip (EE+GS) on the south bridge's PCI bus, the one device lv1's scan finds there on a CECHA01
 	// (0x2331ec scans devices 0 to 15, functions 0 to 3; a console without the chip, the public 3.41 dump, has
 	// no device on bus2). Its PCI id is what ps2_emu looks for (ps2_emu.elf 0x1d404: 0x820e104d). lv1 hides only
 	// the ids of its known table (0x35cc08: 104d:81ff, 104d:8183, 8086:1076), so the chip is bus2's device 0
 	// (the id is the index, 0x23296c).
-	// APPROXIMATION (lv1.md "Approximations"): its position on the bus. lv1 wires interrupts to devices 5 to 8
-	// of bus 0 (0x22f904..0x22f968), so the chip is one of those; which one is not public. The position only
-	// goes back to lv1, in lv1_pci_config_read/write, and decides the interrupt number, which ps2_emu does not
-	// read for this device.
+	// DERIVED WITH PUBLIC FACTS: its position on the bus. On the COK-001 the bridge chip's (CXD9208GP) IDSEL is
+	// wired to AD17 and it has no INTx pin (psdevwiki CXD9208GP, pinout). lv1 scans devices 0 to 15, the sixteen
+	// lines AD16..AD31 of the PCI-to-PCI bridge numbering (device n on AD[16 + n]), so AD17 is device 1, outside
+	// the devices 5 to 8 of lv1's routing table (0x22f904..0x22f968). The position only goes back to lv1, in
+	// lv1_pci_config_read/write.
 	constexpr u64 ps2_chip_pci_bus = 0; // the scanned bus (0x2329c0: the host's bus number, 0 at 0x231ac0)
-	constexpr u64 ps2_chip_pci_dev = 5;
+	constexpr u64 ps2_chip_pci_dev = 1;
 	constexpr u64 ps2_chip_pci_fun = 0;
 	constexpr u64 ps2_chip_pci_id = 0x820e104d;
 
@@ -95,12 +97,12 @@ namespace
 
 	std::set<u64> initial_ioids()
 	{
-		const u64 chip_type = (sb_revision_approximation >> 24) & 0x3f;
-		ensure(chip_type == 3 || chip_type == 4);
+		const u64 chip_type = (sb_revision >> 24) & 0x3f;
+		ensure(chip_type == 1);
 
 		std::set<u64> ioids;
 
-		for (u64 id = 0; id < 2 + 8; id++)
+		for (u64 id = 0; id < 2 + 10; id++)
 		{
 			ioids.emplace(id);
 		}
@@ -856,11 +858,11 @@ namespace
 			n[{bus(1), dev(0), type, 0}] = {3, 0};
 			n[{bus(1), dev(0), intr(0), 0}] = {2, 0};
 
-			// bus1.id: the bus id, and the south bridge's revision word (0x22b760, [sb + 0x18]). This is an
-			// approximation (see sb_revision_approximation). ps2_emu.elf never uses it: its bus scan stores it where
+			// bus1.id: the bus id, and the south bridge's revision word (0x22b760, [sb + 0x18], see sb_revision).
+			// ps2_emu.elf never uses it: its bus scan stores it where
 			// the next read's second value overwrites it (0x1da70, 0x1daa4), and its id readers return the first
 			// value only (0x1dd14, 0x1dd90).
-			n[{bus(1), id, 0, 0}] = {1, sb_revision_approximation};
+			n[{bus(1), id, 0, 0}] = {1, sb_revision};
 
 			// dev1 and dev2, type 4 (USB, PS3_DEV_TYPE_SB_USB), each with two interrupts and two register windows:
 			// regions 1 and 2 of the south bridge's devices 3 and 4 (0x22b838 at 0x238ed4 and 0x238fac), which its
@@ -8456,8 +8458,8 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 	{
 		// lv1_allocate_ioid(ioas_id) -> ioid (lv1 4.93 0x2d7de8, runtime-registered): lv1 creates a single I/O
 		// address space, 0 (0x2d945c), so any other id has no entry (0x2d7e18). The ioid is the lowest free one
-		// of the space (0x2d7a14). The ioids already in use depend on the south bridge revision, an
-		// approximation (initial_ioids). ps2_emu only hands the ioid back to lv1_release_ioid when it shuts the
+		// of the space (0x2d7a14). The ioids already in use depend on the south bridge revision
+		// (initial_ioids). ps2_emu only hands the ioid back to lv1_release_ioid when it shuts the
 		// RSX down (0x45ae4).
 		const u64 ioas_id = in[3];
 		lv1.notice("lv1_allocate_ioid(ioas_id=%u)", ioas_id);

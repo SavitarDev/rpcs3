@@ -890,7 +890,12 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 			data[2] = 0x05;
 			data[3] = 0x32;
 			data[4] = 31;
-			std::memcpy(data + 8, "SONY    PS-SYSTEM       0000", 28);
+
+			// The vendor and product of a CECHA01's drive, a BD-400 whose controller board is the BMD-001 with
+			// the 302R controller (psdevwiki Bluray_Drive, "Blu-ray Drive Revisions"; "SONY PS-SYSTEM 302R" in the
+			// Update Manager's drive type table). PROOF OF CONCEPT: the revision, the drive firmware's version,
+			// has not been determined; it reads 0000.
+			std::memcpy(data + 8, "SONY    PS-SYSTEM   302R0000", 28);
 		}
 
 		return 0;

@@ -288,8 +288,9 @@ other than 0 are UNSUPPORTED for a device outside bus 1 (0x237010).
   entry. The ioid is the lowest free one (0x2d7a14). The space reserves 0 and 1 (0x2d91e4..0x2d92b0) and
   each south bridge device lv1 creates takes the next (0x22de08), except device 6 and the type 0x10 one.
   Which devices lv1 creates depends on the chip type of the south bridge revision (0x3a9af4, 0x3a9b6c,
-  0x3a9c20; types 3 and 4: devices 0 to 4, 7, 0xc, 9, plus 6 for type 3, eight ioids; type 1 creates
-  more). With the approximated revision (chip type 3) the guest's first ioid is 10.
+  0x3a9c20). A CECHA01's south bridge, the SPIDER DX 3.1 (word 0x01000302, psdevwiki South_Bridge), is chip
+  type 1: devices 0 to 7, 0xa, 0xd (type 0x10), 9 and 0xb (0x3a9dc0..0x3a9e44, 0x3a9d58, 0x3a9b7c, 0x3a9d04),
+  ten ioids, so the guest's first ioid is 12. (Types 3 and 4 create 0 to 4, 7, 0xc and 9, and 6 for type 3.)
   ps2_emu only gives the ioid back to `release_ioid` (119) when it shuts the RSX down (0x45ae4).
 - `allocate_io_segment(ioas_id, size, page)` (0x2da1f0 -> 0x2d9d20): space 0 only; the size below 1 << 35
   and at most 256 MB, the page 12, 16, 20 or 24 (0x2b9db0). lv1 takes the lowest free segment of the space
@@ -369,8 +370,10 @@ So ps2_emu's two `allocate_io_segment` calls (128 MB, 4 KB pages) get 0x20000000
   the `intr` node is {1, that number} (0x238bdc), or three nodes for devices the Communication Processor
   driver marks (0x2888c0, only with that driver's hardware).
 - On a CECHA01 the scan finds the PS2 chip, 104D:820E (ps2_emu's comparison at 0x1d404), so bus2 has one
-  device: id 0, type 1, pci_bus 0, `reg` type 1 with (0x60000000, 0x100000). See "Approximations" for its
-  position and BAR size.
+  device: id 0, type 1, pci_bus 0, pci_dev 1, `reg` type 1 with (0x60000000, 0x100000). The bridge chip's
+  (CXD9208GP) IDSEL is wired to AD17 and it has no INTx pin (psdevwiki CXD9208GP); lv1's scan of devices 0 to
+  15 is the PCI-to-PCI bridge numbering (device n on AD[16 + n]), so the chip is device 1, outside lv1's routing
+  table (0x22f478 answers 0x34 for it; ps2_emu does not read the `intr` node, which stays unmodelled). See "Approximations" for its BAR size.
 - `pci_config_read/write` (0x3063cc/0x306190 -> 0x2361c0/0x235fa0): argument checks (bus > 4, bus/dev/fun >
   0xff, offset > 0xff, or 0xfff on bus 3, size not 1/2/4: ILLEGAL of that argument); buses 1 and 4 are an
   ACCESS_VIOLATION, others but 2 and 3 NO_ENTRY; misaligned: ILLEGAL of the size; writes to 0x10..0x3f:
@@ -930,21 +933,6 @@ because the boot uses the value and nothing fixes it: it is kept as small as pos
 in the code, and listed with what ps2_emu does with it, which is why it cannot change the boot. A value read
 on a CECHA01 replaces any of them.
 
-- **South bridge revision** (`sb_revision_approximation`). lv1 reads it from the chip
-  (0x24000087000, 0x22c66c). The model uses 0x3000103, the `bus1.id` revision word of the public 3.41
-  GameOS repository dump on psdevwiki (Repository_Nodes). That console's model is not known: its platform
-  id `CokF10` carries the chassis letter F, which psdevwiki only defines from the COK-002 on, while the
-  CECHA01 has a COK-001. Used for:
-  - the second value of `bus1.id` (ps2_emu never uses it);
-  - the ioids lv1's south bridge devices hold, so the ioid `allocate_ioid` returns (10). ps2_emu only
-    hands it back to `release_ioid`.
-
-- **The PS2 chip's position on the south bridge's PCI bus** (`ps2_chip_pci_dev`, device 5, function 0).
-  lv1 scans devices 0 to 15, functions 0 to 3 (0x2331ec) and routes interrupts to devices 5 to 8 of bus 0
-  (0x22f904..0x22f968), so the chip is in one of those four slots; which one is board wiring. The
-  position only goes back to lv1 in `pci_config_read/write` and decides the interrupt number (0x22f478:
-  5 -> 0x36, 6 -> 0x33, 7 -> 0x34, 8 -> 0x35), and ps2_emu does not read this device's `intr` node, which
-  therefore stays unmodelled.
 - **The chip's first BAR is a memory one of at most 1 MB** (`ps2_chip_bar0_size`). lv1 records a smaller
   memory BAR as 1 MB (0x232d18) and places the bus's first device at the start of the PCI window, so the
   window is 0x60000000 with 1 MB for any BAR up to 1 MB; ps2_emu maps the first memory window it finds
