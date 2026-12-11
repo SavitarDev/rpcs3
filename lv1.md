@@ -779,6 +779,16 @@ scan 0x1d954 reads `bus{n}.type`, `num_dev` and `dev{n}.type`, then the bus and 
   flags (0x22254).
 - The disc: `/dev_ps2disc/` of vfs.yml names the root of a host optical drive (`D:/`), a folder of a disc's
   files, or a disc image (`.iso`), named itself or as the only one in a folder with no SYSTEM.CNF (see "Proof of concept", "Storage").
+- The tray: Emulation > Eject Disc opens it and Insert Disc closes it holding the image chosen (a disc in it is
+  taken out first), while a guest operating system runs; START STOP UNIT with LoEj does the same from the guest.
+  With the tray open there is no medium: commands answer NOT READY, MEDIUM NOT PRESENT - TRAY OPEN (3a/02;
+  3a/01 for a closed tray with nothing in it). GET EVENT STATUS NOTIFICATION of the media class reports
+  MediaRemoval once when the tray opens and NewMedia once when it closes, with the tray and medium bits (MMC-5
+  6.6), and the first command after the tray closed other than INQUIRY, REQUEST SENSE, GET EVENT STATUS
+  NOTIFICATION and the mode pages gets UNIT ATTENTION, NOT READY TO READY CHANGE (06/28/00). ps2_emu polls the
+  media class every second while a game runs (0x24c94) and reads the tray bit (0x24cf4); GTA San Andreas shows
+  its "disc tray is open" message and goes on when the disc is back. lv1 posts no device event for the change, so
+  lv2 on the GameOS does not see it (its answers to a tray that opens, 0xaccb4, have not been followed).
 
 ### The disk (`lv1_disk.cpp`, `lv1_ufs2.cpp`)
 

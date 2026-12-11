@@ -2764,6 +2764,12 @@ game_boot_result Emulator::Load(const std::string& title_id, bool is_disc_patch,
 				{
 					ppu_exec.set_error(elf_error::header_type);
 				}
+				else
+				{
+					// The guest reads the BD drive itself: a disc is taken out and put in through its tray
+					g_emu_callbacks.enable_disc_eject(true);
+					g_emu_callbacks.enable_disc_insert(true);
+				}
 			}
 			else if (ppu_load_exec(ppu_exec, false, m_path, DeserialManager()))
 			{
@@ -5021,6 +5027,14 @@ void Emulator::EjectDisc()
 		return;
 	}
 
+	// The BD drive's tray opens whatever it holds
+	if (lv1_guest_running())
+	{
+		sys_log.notice("Ejecting disc...");
+		lv1_bdvd_eject();
+		return;
+	}
+
 	if (vfs::get("/dev_bdvd").empty() && vfs::get("/dev_ps2disc").empty())
 	{
 		sys_log.error("Can not eject disc if both dev_bdvd and dev_ps2disc are not mounted!");
@@ -5046,6 +5060,13 @@ game_boot_result Emulator::InsertDisc(const std::string& path)
 	}
 
 	sys_log.notice("Inserting disc... (path='%s')", path);
+
+	// The disc goes into the BD drive's tray; what it holds is the drive's to read (lv1_bdvd.cpp)
+	if (lv1_guest_running())
+	{
+		lv1_bdvd_insert(path);
+		return game_boot_result::no_errors;
+	}
 
 	const std::string hdd0_game = vfs::get("/dev_hdd0/game/");
 	const bool from_hdd0_game = IsPathInsideDir(path, hdd0_game);

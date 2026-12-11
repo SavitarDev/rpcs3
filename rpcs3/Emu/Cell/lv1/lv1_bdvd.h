@@ -37,7 +37,29 @@ struct lv1_bdvd
 
 	// The SYSTEM.CNF key of the disc in the tray: "BOOT2" for a PlayStation 2 disc, "BOOT" for a PlayStation one
 	std::string boot_key;
+
+	// The host path of the medium the tray holds: /dev_ps2disc's when the drive is first used, then the one a
+	// disc inserted while the system runs came from
+	std::string medium_path;
+
+	// The tray is open: there is no medium until it closes
+	bool tray_open = false;
+
+	// The media event GET EVENT STATUS NOTIFICATION has not reported yet (MMC-5 Table 125): 2 NewMedia, 3
+	// MediaRemoval, 0 none
+	u8 media_event = 0;
+
+	// The drive has a unit attention to report since a medium was loaded (MMC-5 4.1.6.1: NOT READY TO READY
+	// CHANGE, MEDIUM MAY HAVE CHANGED)
+	bool unit_attention = false;
 };
+
+// The tray opens: the medium is taken out (a host drive's medium is no longer read), MediaRemoval is reported
+void lv1_bdvd_open_tray(lv1_bdvd& drive);
+
+// The tray closes holding the medium at path (empty for the one it held): NewMedia is reported and the next
+// command gets the unit attention of a medium loaded
+void lv1_bdvd_close_tray(lv1_bdvd& drive, std::string path);
 
 // The result of a packet command: 0 when it succeeds, otherwise CHECK CONDITION with its sense data as lv1
 // reports a command's status (Linux ps3rom.c, decode_lv1_status: status >> 24 the SCSI status, then the sense

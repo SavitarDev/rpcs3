@@ -74,6 +74,7 @@
 #include "Emu/system_config.h"
 #include "Emu/savestate_utils.hpp"
 #include "Emu/Cell/timers.hpp"
+#include "Emu/Cell/lv1/lv1.h"
 
 #include "Crypto/unpkg.h"
 #include "Crypto/unself.h"
@@ -2030,6 +2031,9 @@ void main_window::OnEmuPause()
 
 void main_window::OnEmuStop()
 {
+	ui->ejectDiscAct->setEnabled(false);
+	ui->insertDiscAct->setEnabled(false);
+
 	const QString title = GetCurrentTitle();
 	const QString play_tooltip = tr("Play %0").arg(title);
 
@@ -2974,7 +2978,11 @@ void main_window::CreateConnects()
 		gui_log.notice("User triggered insert disc action in menu bar");
 
 		const QString path_last_game = m_gui_settings->GetValue(gui::fd_insert_disc).toString();
-		const QString dir_path = QFileDialog::getExistingDirectory(this, tr("Select Disc Game Folder"), path_last_game, QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
+
+		// A system that reads the BD drive itself takes a disc image into the tray
+		const QString dir_path = lv1_guest_running()
+			? QFileDialog::getOpenFileName(this, tr("Select Disc Image"), path_last_game, tr("Disc images (*.iso);;All files (*)"))
+			: QFileDialog::getExistingDirectory(this, tr("Select Disc Game Folder"), path_last_game, QFileDialog::ShowDirsOnly | QFileDialog::DontResolveSymlinks);
 
 		if (dir_path.isEmpty())
 		{

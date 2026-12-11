@@ -110,6 +110,13 @@ std::optional<u32> lv1_memory_address(u64 lpar_addr);
 // Whether the emulated system is a partition lv1 runs a guest operating system in (lv1_load_guest_os)
 bool lv1_guest_running();
 
+// The BD drive's tray opens, taking the disc out (the console's eject button)
+void lv1_bdvd_eject();
+
+// The BD drive's tray closes holding the disc at a host path: a host optical drive's root, a folder of a disc's
+// files, a disc image or a folder holding one (a disc already in is taken out first)
+void lv1_bdvd_insert(const std::string& path);
+
 // lv1 makes the partition of the GameOS, whose kernel RPCS3's lv2 stands for: called when the emulator boots a
 // GameOS process
 void lv1_boot_gameos();

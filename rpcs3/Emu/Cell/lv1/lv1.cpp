@@ -4005,6 +4005,21 @@ bool lv1_guest_running()
 	return g_fxo->get<lv1_state>().ppu_ids[0] != 0;
 }
 
+void lv1_bdvd_eject()
+{
+	auto& lv1s = g_fxo->get<lv1_state>();
+	std::lock_guard drive_lock(lv1s.bdvd_mutex);
+	lv1_bdvd_open_tray(lv1s.bdvd);
+}
+
+void lv1_bdvd_insert(const std::string& path)
+{
+	auto& lv1s = g_fxo->get<lv1_state>();
+	std::lock_guard drive_lock(lv1s.bdvd_mutex);
+	lv1_bdvd_open_tray(lv1s.bdvd);
+	lv1_bdvd_close_tray(lv1s.bdvd, path);
+}
+
 std::optional<u32> lv1_memory_address(u64 lpar_addr)
 {
 	auto& lv1s = g_fxo->get<lv1_state>();

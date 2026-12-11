@@ -674,26 +674,25 @@ namespace
 	}
 }
 
-u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 size, bool to_host)
+namespace
 {
-	bdvd_log.trace("packet %s, %u bytes %s", describe(packet), size, to_host ? "in" : "out");
-
-	if (packet[0] == 0x5a && to_host)
+	// The medium in the tray, opened the first time a command needs it after the tray closed
+	void load_medium(lv1_bdvd& drive)
 	{
-		return mode_sense_10(drive, packet, data, size);
-	}
+		if (drive.host_checked)
+		{
+			return;
+		}
 
-	if (packet[0] == 0x55 && !to_host)
-	{
-		return mode_select_10(drive, packet, data, size);
-	}
-
-	if (!drive.host_checked)
-	{
 		drive.host_checked = true;
 
+		if (drive.medium_path.empty())
+		{
+			drive.medium_path = ps2disc_path();
+		}
+
 		// What the disc is, read from its file system before the drive is opened past it
-		const std::string path = ps2disc_path();
+		const std::string& path = drive.medium_path;
 		drive.boot_key = folder_boot_key(path);
 		drive.host = lv1_host_drive::open(path);
 
@@ -721,6 +720,96 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 			bdvd_log.warning("'%s' holds no SYSTEM.CNF naming BOOT or BOOT2 (%s)", path, fs::g_tls_error);
 		}
 	}
+}
+
+void lv1_bdvd_open_tray(lv1_bdvd& drive)
+{
+	if (drive.tray_open)
+	{
+		return;
+	}
+
+	bdvd_log.notice("The tray opens: '%s' is taken out", drive.medium_path);
+	drive.tray_open = true;
+	drive.host.reset();
+	drive.folder.reset();
+	drive.boot_key.clear();
+	drive.host_checked = true;
+	drive.unit_attention = false;
+	drive.media_event = 3;
+}
+
+void lv1_bdvd_close_tray(lv1_bdvd& drive, std::string path)
+{
+	if (!path.empty())
+	{
+		drive.medium_path = std::move(path);
+	}
+
+	bdvd_log.notice("The tray closes holding '%s'", drive.medium_path);
+	drive.tray_open = false;
+	drive.host_checked = false;
+	drive.unit_attention = true;
+	drive.media_event = 2;
+}
+
+u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 size, bool to_host)
+{
+	bdvd_log.trace("packet %s, %u bytes %s", describe(packet), size, to_host ? "in" : "out");
+
+	// START STOP UNIT with LoEj and no power condition (MMC-5 6.39): Start loads the medium (the tray closes),
+	// otherwise it is ejected (the tray opens)
+	if (packet[0] == 0x1b && packet[4] & 0x02 && !(packet[4] & 0xf0))
+	{
+		if (packet[4] & 0x01)
+		{
+			if (drive.tray_open)
+			{
+				lv1_bdvd_close_tray(drive, {});
+			}
+		}
+		else
+		{
+			lv1_bdvd_open_tray(drive);
+		}
+
+		return 0;
+	}
+
+	// GET EVENT STATUS NOTIFICATION of the media class, polled (MMC-5 6.6): the media event not yet reported
+	// (reported once), the tray and whether a medium is present
+	if (packet[0] == 0x4a && to_host && packet[4] & 0x10 && size >= 8 && (drive.tray_open || drive.media_event))
+	{
+		load_medium(drive);
+		std::memset(data, 0, size);
+		data[1] = 6;
+		data[2] = 4;
+		data[3] = 0x56;
+		data[4] = std::exchange(drive.media_event, 0);
+		data[5] = drive.tray_open ? 0x01 : drive.host || drive.folder ? 0x02 : 0x00;
+		return 0;
+	}
+
+	// A medium loaded: the first command other than these gets CHECK CONDITION, UNIT ATTENTION, NOT READY TO
+	// READY CHANGE (MMC-5 4.1.6.1, SPC-3 5.9.7: INQUIRY, REQUEST SENSE and GET EVENT STATUS NOTIFICATION do not
+	// report it)
+	if (drive.unit_attention && packet[0] != 0x12 && packet[0] != 0x03 && packet[0] != 0x4a && packet[0] != 0x5a && packet[0] != 0x55)
+	{
+		drive.unit_attention = false;
+		return lv1_atapi_check_condition(0x06, 0x28, 0x00);
+	}
+
+	if (packet[0] == 0x5a && to_host)
+	{
+		return mode_sense_10(drive, packet, data, size);
+	}
+
+	if (packet[0] == 0x55 && !to_host)
+	{
+		return mode_select_10(drive, packet, data, size);
+	}
+
+	load_medium(drive);
 
 	if ((drive.host || drive.folder) && packet[0] == 0xd1 && to_host && data)
 	{
@@ -853,10 +942,11 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 		}
 	}
 
-	// PROOF OF CONCEPT: the drive has no medium (the tray is empty). The status of a command that fails is
-	// CHECK CONDITION with the sense in its low 24 bits (Linux's decode_lv1_status): NOT READY, MEDIUM NOT
-	// PRESENT (MMC-5 Table F.1).
-	constexpr u64 not_ready_no_medium = 0x02'02'3a'00;
+	// PROOF OF CONCEPT: the drive has no medium (the tray is empty, or open). The status of a command that fails
+	// is CHECK CONDITION with the sense in its low 24 bits (Linux's decode_lv1_status): NOT READY, MEDIUM NOT
+	// PRESENT, TRAY CLOSED or TRAY OPEN (MMC-5 Table F.1).
+	const u8 tray_ascq = drive.tray_open ? 0x02 : 0x01;
+	const u64 not_ready_no_medium = lv1_atapi_check_condition(0x02, 0x3a, tray_ascq);
 
 	if (to_host && data)
 	{
@@ -877,6 +967,7 @@ u64 lv1_bdvd_packet(lv1_bdvd& drive, std::span<const u8> packet, u8* data, u32 s
 			data[2] = 0x02;
 			data[7] = 10;
 			data[12] = 0x3a;
+			data[13] = tray_ascq;
 		}
 
 		return 0;
