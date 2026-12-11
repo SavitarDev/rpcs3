@@ -8368,11 +8368,6 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 			return;
 		}
 
-		if (bus_id == 3)
-		{
-			fmt::throw_exception("lv1_pci_config: bus3 has not been followed");
-		}
-
 		if (offset & (size - 1))
 		{
 			gpr[3] = lv1_status(LV1_ILLEGAL_PARAMETER_VALUE, 0x20);
@@ -8385,7 +8380,10 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 			return;
 		}
 
-		if (pci_bus != ps2_chip_pci_bus || pci_dev != ps2_chip_pci_dev || pci_fun != ps2_chip_pci_fun)
+		// Both buses take the same path (0x235074 or 0x232aa4 the host, then 0x231fcc its list of enumerated
+		// functions by bus, device and function): bus3's host enumerated no device on a CECHA01 (the repository
+		// lists none), so every function of it is unlisted
+		if (bus_id == 3 || pci_bus != ps2_chip_pci_bus || pci_dev != ps2_chip_pci_dev || pci_fun != ps2_chip_pci_fun)
 		{
 			gpr[3] = lv1_status(LV1_NO_ENTRY);
 			gpr[4] = write ? 0 : u64{umax};

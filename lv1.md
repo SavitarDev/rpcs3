@@ -387,7 +387,8 @@ So ps2_emu's two `allocate_io_segment` calls (128 MB, 4 KB pages) get 0x20000000
 - `pci_config_read/write` (0x3063cc/0x306190 -> 0x2361c0/0x235fa0): argument checks (bus > 4, bus/dev/fun >
   0xff, offset > 0xff, or 0xfff on bus 3, size not 1/2/4: ILLEGAL of that argument); buses 1 and 4 are an
   ACCESS_VIOLATION, others but 2 and 3 NO_ENTRY; misaligned: ILLEGAL of the size; writes to 0x10..0x3f:
-  ACCESS_VIOLATION of the offset; an unlisted function: NO_ENTRY (read value -1). The chip's configuration
+  ACCESS_VIOLATION of the offset; an unlisted function: NO_ENTRY (read value -1). Bus 3 takes the same path
+  through its own host (0x235074), which has enumerated no function on a CECHA01. The chip's configuration
   space is only known at offset 0 (its id); ps2_emu writes 0x146 to the command register and 0 at 0xc.
 - `open_device` on bus2 finds the device by id (0x236568 -> 0x232b5c; NO_ENTRY of the second argument
   otherwise) and `map_device_mmio_region` uses the same generic path as the south bridge's devices
