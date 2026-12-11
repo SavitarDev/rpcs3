@@ -89,8 +89,8 @@ Theft Auto: San Andreas (NTSC, v3.00):
 - Full speed in the scenes measured (the dormitory, menus, the opening): the EE at 59.94 vertical blanks a
   second and the game at its 30 frames a second, with the sound continuous.
 - Grand Theft Auto: San Andreas from the XMB to the game: the EE at 59.94 vertical blanks a second while walking
-  through Los Santos, its thread idle 15 to 25% of the time; RPCS3 shows 60 frames a second when ps2_emu outputs a
-  60 Hz mode (see "Video"). A memory card assigned in the game's own menu loads its save.
+  through Los Santos, with cars and pedestrians in the first street; RPCS3 shows 60 frames a second when ps2_emu
+  outputs a 60 Hz mode (see "Video"). A memory card assigned in the game's own menu loads its save.
 - ps2_emu's PS-button menu: Quit Game, Reset Game and Turn Off the System.
 
 Nothing else has been tested.
@@ -118,9 +118,6 @@ Nothing else has been tested.
 - **Booted directly.** There is no inter-lpar parameter (the first 0x4f0 bytes of the XMB's
   `ps2bootparam.dat`), so ps2_emu uses its defaults: the enter button is circle, the language is its default,
   the memory cards are not assigned, and the PS2's clock reads zero, which saves record as 31/12/2069.
-- **Grand Theft Auto: San Andreas** puts few or no cars and pedestrians in its streets, although its population
-  files (`POPCYCLE.DAT`, `CARGRP.DAT`, `PEDGRP.DAT`) and the car and pedestrian models it streams from `GTA3.IMG`
-  reach the EE's memory intact; the cause has not been found.
 - Rumble and the pad's LEDs, the network, PAL, PlayStation 1 discs (`ps1_emu`), the other PS2 emulators of
   later models (`ps2_gxemu`, `ps2_netemu`), and anything but Windows for the host drive and for loading the
   core.
@@ -133,9 +130,11 @@ interpreter enters (the "IOP Core" setting, `ppu_compile_supervisor_island`). It
 instruction of the 4.93 image.
 
 The EE+GS core runs on a thread of its own and is held to the console's clock (see "Timing" in
-`PS2_CORE_INTEGRATION.md`); the RSX's video input converts and stores each field of the GS's signal on a thread of its
-own too, so that the EE does not wait for it. In the scenes measured the EE's thread is idle about three
-quarters of the time with Persona 3 FES and 15 to 25% of it with Grand Theft Auto: San Andreas.
+`PS2_CORE_INTEGRATION.md`); the reference core runs the GS, VU1 and the PCRTC's field on threads of their own, and
+the RSX's video input converts and stores each field of the GS's signal on a thread of its own too, so that the EE
+does not wait for them. Grand Theft Auto: San Andreas generates its traffic only when the EE keeps to the host's
+clock: with the GS and VU1 on the EE's thread it fell 9 to 18 ms behind while walking through Los Santos, and with
+them on their own threads 0 to 3 ms.
 
 Most of the host threads that show as busy are waiting in a loop, as their code does on the console: ps2_emu's
 IOP thread between the slices of its core (its scheduler's count goes on at the same rate whether the scheduler

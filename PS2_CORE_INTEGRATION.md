@@ -179,13 +179,29 @@ what a core of yours has to do too:
   EE thread goes on once they are done. Waking the EE thread for each access and waiting to be woken in turn
   cost a read about 40 microseconds; carried out at once it costs about 2.
 - **The EE at the console's clock.** The EE thread compares its cycles (294.912 MHz) with the host's clock at
-  every event test and waits while it is ahead by more than 250 microseconds; an access from the IOP side ends
-  the wait at once. An EE that ran a frame's cycles in a burst and slept until the vertical blank would see
+  every event test and waits while it is ahead by more than 250 microseconds, carrying out the IOP side's
+  accesses meanwhile. An EE that ran a frame's cycles in a burst and slept until the vertical blank would see
   every answer of the IOP a frame late, and a game that talks to the IOP thousands of times while it loads
-  would barely move.
+  would barely move. An access must not end the wait either: the EE then runs ahead of the host at every access,
+  and a game that times its own work with the EE's timers measures it several times too long. Grand Theft Auto:
+  San Andreas times a streaming step (a call to the IOP's CDSTREAM module included) with timer 2 and generates
+  its traffic only when the step takes less than 4 ms; with the EE ahead at every access it took 2 to 3 ms of the
+  host's time and 12 to 19 ms of the EE's, and the streets stayed empty.
 - **No work on the EE thread that the console does elsewhere.** Whatever the EE thread spends outside the EE
-  (drawing, handing a picture over) is time in which it answers no register access. The reference core keeps
-  PCSX2's rasterizer threads, and RPCS3 converts the pictures for the RSX's video input on its own thread.
+  (drawing, handing a picture over) is time in which it answers no register access and falls behind the host's
+  clock, after which it runs its cycles faster than the console's to catch up. The reference core runs the GS on
+  a thread of its own (the GIF's packets, the vertical blanks and the resets go to it in order, as PCSX2's MTGS
+  does), VU1 on another (PCSX2's MTVU), and makes the field of the PCRTC's signal on a third; it keeps PCSX2's
+  rasterizer threads, and RPCS3 converts the pictures for the RSX's video input on its own thread. With the GS
+  and VU1 on the EE thread, Grand Theft Auto: San Andreas kept the EE 9 to 18 ms behind the host while walking
+  through Los Santos (the GS's transfers alone took a quarter of the thread's time).
+- **The GS's interrupts from VU1's packets.** With VU1 on its own thread the SIGNAL, FINISH and LABEL of the
+  packets it hands to the GS reach the EE through the VU1 thread. PCSX2 takes them only when the EE next starts
+  VU1 or VIF1; the reference core takes them at every event test. Grand Theft Auto: San Andreas drew no HUD
+  (radar, health, weapon) otherwise.
+- **The buffers shown, read at the vertical blank.** The GS thread reads the buffers the PCRTC shows when it
+  reaches the vertical blank, before the next frame's commands: read later, on the thread that makes the field,
+  they may already hold some of the next frame.
 - **A start of SIF0 before the store returns.** ps2_emu's IOP refills the source of a SIF0 transfer as soon
   as its store to channel 9's CHCR (bit 24) is done: mcserv sends a memory card file in pieces of 0x2000 bytes
   from the same IOP buffer (0x86a00 in Grand Theft Auto: San Andreas). A core that queues that store and starts
