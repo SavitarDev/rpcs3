@@ -265,8 +265,13 @@ struct ppu_storage_interrupt
 };
 
 // The emulator address of an effective address a supervisor thread accesses for data, or of the
-// instruction it fetches. Throws ppu_storage_interrupt when the translation fails.
+// instruction it fetches. Throws ppu_storage_interrupt when the translation fails. Defined at the end of this
+// header; ppu_supervisor_translate_slow is the whole translation (PPUThread.cpp).
 u32 ppu_supervisor_translate(ppu_thread& ppu, u64 ea, u32 size, bool store, bool fetch = false);
+u32 ppu_supervisor_translate_slow(ppu_thread& ppu, u64 ea, u32 size, bool store, bool fetch);
+
+// Bumped by lv1 whenever the hash table may translate differently (lv1.cpp)
+extern atomic_t<u64> g_lv1_htab_generation;
 
 // Take an External (0x500), Decrementer (0x900) or System Call (0xc00) interrupt on a supervisor thread,
 // resuming at return_addr afterwards
@@ -613,4 +618,25 @@ template<typename To = u64, typename From>
 inline To ppu_gpr_cast(const From& value)
 {
 	return ppu_gpr_cast_impl<To>::from(ppu_gpr_cast_impl<From>::to(value));
+}
+
+// A supervisor thread's translation, answered here when the model's direct-mapped cache holds the page (64-bit
+// mode, relocation on, the hash table unchanged since the cache was filled): the interpreter asks for one on
+// every instruction and access
+inline u32 ppu_supervisor_translate(ppu_thread& ppu, u64 ea, u32 size, bool store, bool fetch)
+{
+	const auto& sv = *ppu.supervisor;
+
+	if ((sv.msr & ppu_msr::sf) && (sv.msr & (fetch ? ppu_msr::ir : ppu_msr::dr)) && sv.translations_generation == g_lv1_htab_generation.load())
+	{
+		const u64 tlb_index = (ea >> 12) % ppu_supervisor_state::tlb_size;
+		const u32 page = sv.tlb_page[tlb_index];
+
+		if (sv.tlb_tag[tlb_index] == (ea >> 12) + 1 && (ea & 0xfff) + size <= 0x1000 && (!store || page & 1) && (!fetch || page & 2))
+		{
+			return (page & ~0xfffu) | static_cast<u32>(ea & 0xfff);
+		}
+	}
+
+	return ppu_supervisor_translate_slow(ppu, ea, size, store, fetch);
 }

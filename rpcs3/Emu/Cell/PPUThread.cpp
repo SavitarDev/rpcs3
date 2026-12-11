@@ -2925,7 +2925,7 @@ void ppu_supervisor_interrupt(ppu_thread& ppu, u32 vector, u64 return_addr)
 	ppu.cia = vector;
 }
 
-u32 ppu_supervisor_translate(ppu_thread& ppu, u64 ea, u32 size, bool store, bool fetch)
+u32 ppu_supervisor_translate_slow(ppu_thread& ppu, u64 ea, u32 size, bool store, bool fetch)
 {
 	auto& sv = *ppu.supervisor;
 

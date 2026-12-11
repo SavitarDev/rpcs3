@@ -39,12 +39,12 @@
 
 LOG_CHANNEL(lv1);
 
+// Bumped whenever the hash table SDR1 points to may translate differently (an entry written, another table
+// selected), so that the PPE threads drop the translations they cached
+atomic_t<u64> g_lv1_htab_generation{0};
+
 namespace
 {
-
-	// Bumped whenever the hash table SDR1 points to may translate differently (an entry written, another
-	// table selected), so that the PPE threads drop the translations they cached
-	atomic_t<u64> g_htab_generation{0};
 
 	// The LAID of the PS2 partition, the one lv1 itself names for the disk (0x25b77c) and default.spp lists
 	constexpr u64 ps2_partition_laid = 0x1020000003000001;
@@ -2623,7 +2623,7 @@ namespace
 
 u64 lv1_htab_generation()
 {
-	return g_htab_generation;
+	return g_lv1_htab_generation;
 }
 
 static std::optional<lv1_translation> htab_lookup(const lv1_state& lv1s, u64 vas_id, u64 vsid, u64 offset, bool large, u32 lp);
@@ -3630,7 +3630,7 @@ void lv1_device_access(u64 lpar_addr, u8* data, u32 size, bool store)
 				(reg == 0x1110 ? spe.slb[spe.slb_index].esid : spe.slb[spe.slb_index].vsid) = value;
 
 				// The SPEs' cached translations (spe_translate) follow the SLB too
-				g_htab_generation++;
+				g_lv1_htab_generation++;
 			}
 
 			return;
@@ -3830,7 +3830,7 @@ namespace
 		u64 device_lpar = umax;
 
 		// A translation of memory within one page is kept per thread until the page table or an SLB changes
-		// (g_htab_generation): ps2_emu's SPU2 SPE reads its sound memory hundreds of thousands of times a second,
+		// (g_lv1_htab_generation): ps2_emu's SPU2 SPE reads its sound memory hundreds of thousands of times a second,
 		// and the walk below, under lv1's lock, made it mix at half speed
 		struct cached_page
 		{
@@ -3842,7 +3842,7 @@ namespace
 		static thread_local std::array<cached_page, 64> s_cache{};
 		static thread_local u64 s_generation = umax;
 
-		const u64 generation = g_htab_generation;
+		const u64 generation = g_lv1_htab_generation;
 
 		if (s_generation != generation)
 		{
@@ -3941,7 +3941,7 @@ namespace
 		}
 
 		// Memory only (a device's registers are reached each time); a load's entry is not used for stores
-		if (one_page && generation == g_htab_generation)
+		if (one_page && generation == g_lv1_htab_generation)
 		{
 			slot = {key, result & ~0xfffu, store};
 		}
