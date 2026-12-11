@@ -6001,7 +6001,7 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 	{
 		// lv1_gpu_device_unmap(dev_id) (lv1 4.93 0x20d774). With lv1's flag 0x363f08 clear the ids are not
 		// restricted: the calling partition's RSX device (ILLEGAL without one), then 0x20b3ec: an id above 15 is
-		// ILLEGAL, device 1 goes to its own object (+256, 0x21f4bc, not followed), and for the others the mapping
+		// ILLEGAL, device 1 goes to its own object (+256, 0x21f4bc), and for the others the mapping
 		// kept for the id (+72 + id * 8) is taken out of the partition (0x2dd3d8), NO_ENTRY when there was none.
 		const u64 gpu_dev_id = in[3];
 		lv1.notice("lv1_gpu_device_unmap(dev_id=%u)", gpu_dev_id);
@@ -6014,11 +6014,9 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 			return;
 		}
 
-		if (gpu_dev_id == 1)
-		{
-			fmt::throw_exception("lv1_gpu_device_unmap(): device 1 (0x21f4bc) has not been followed");
-		}
-
+		// Device 1's own object (0x21f4bc) holds its mapping at +32: none is NO_ENTRY, otherwise it is taken out of
+		// the partition (0x2dd3d8) as for the others. lv1_gpu_device_map does not map device 1 in the model, so the
+		// search below finds none for it.
 		for (auto it = lv1s.gpu_regions.begin(); it != lv1s.gpu_regions.end(); ++it)
 		{
 			if (it->second.gpu_dev_id == gpu_dev_id)
