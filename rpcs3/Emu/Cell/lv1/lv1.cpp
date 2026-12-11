@@ -4299,16 +4299,18 @@ void lv1_video_in_field(const u32* pixels, u32 width, u32 lines, u32 pitch, u32 
 			interlaced, width, lines, x0, y0);
 	}
 
-	// Far behind the core (the host stalled the video input): the oldest two fields go, so that the parities
-	// still alternate
-	while (vin.pending.size() >= 8)
+	vin.pending.push_back(std::move(f));
+	video_in_advance(vin, get_system_time());
+
+	// On the console the GS's signal is the field the GS puts out now; the queue only takes up the host's jitter.
+	// The core and the grid run at the same rate, so fields that piled up (the EE catching up after a slow stretch
+	// of the host) would stay queued for good, each one a field of delay between the game and the screen: with
+	// more than one field waiting besides the newest, the oldest two go, so that the parities still alternate.
+	while (vin.pending.size() > 2)
 	{
 		vin.pending.pop_front();
 		vin.pending.pop_front();
 	}
-
-	vin.pending.push_back(std::move(f));
-	video_in_advance(vin, get_system_time());
 }
 
 u8* lv1_ps2_bridge_dma(u32 bus_addr, u32 size)
@@ -4571,7 +4573,7 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 
 		vas->htab[index * 2] = hpte_v;
 		vas->htab[index * 2 + 1] = hpte_r;
-		g_htab_generation++;
+		g_lv1_htab_generation++;
 		gpr[3] = LV1_SUCCESS;
 		return;
 	}
@@ -4647,7 +4649,7 @@ static void lv1_call(lv1_caller& caller, u64 code, const std::array<u64, 11>& in
 		}
 
 		lv1s.selected_vas = vas_id;
-		g_htab_generation++;
+		g_lv1_htab_generation++;
 		gpr[3] = LV1_SUCCESS;
 		return;
 	}
