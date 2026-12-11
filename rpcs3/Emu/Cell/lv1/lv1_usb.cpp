@@ -32,8 +32,8 @@ lv1_usb_device::result lv1_usb_device::control(const std::array<u8, 8>& setup, s
 
 	switch (request)
 	{
-	case 0: // GET_STATUS: not self powered, no remote wakeup
-		data = {0, 0};
+	case 0: // GET_STATUS: no remote wakeup
+		data = {static_cast<u8>(self_powered() ? 1 : 0), 0};
 		return result::ack;
 	case 1: // CLEAR_FEATURE
 	case 3: // SET_FEATURE
@@ -253,14 +253,18 @@ namespace
 		return (usb.ehci.portsc[port] & 0x2000) != 0;
 	}
 
-	// The device a transaction to a function address reaches: one on an enabled root port with that address
+	// The device a transaction to a function address reaches: one on an enabled root port with that address, or
+	// behind a hub there
 	lv1_usb_device* find_device(lv1_usb_controller& usb, u8 address)
 	{
 		for (u32 i = 0; i < 2; i++)
 		{
-			if (usb.ports[i] && companion_owns(usb, i) && (usb.ohci.rh_port_status[i] & port_pes) && usb.ports[i]->address == address)
+			if (usb.ports[i] && companion_owns(usb, i) && (usb.ohci.rh_port_status[i] & port_pes))
 			{
-				return usb.ports[i].get();
+				if (lv1_usb_device* found = usb.ports[i]->find(address))
+				{
+					return found;
+				}
 			}
 		}
 

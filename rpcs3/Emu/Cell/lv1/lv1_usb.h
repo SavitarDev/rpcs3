@@ -36,6 +36,13 @@ struct lv1_usb_device
 	// The device's speed on its port: full speed (12 Mb/s) unless it says otherwise
 	virtual bool high_speed() const { return false; }
 
+	// Whether the device has its own power (GET_STATUS, 9.4.5): bus-powered unless it says otherwise
+	virtual bool self_powered() const { return false; }
+
+	// The device a transaction to a function address reaches through this one: this device, or for a hub one
+	// on its downstream ports
+	virtual lv1_usb_device* find(u8 addr) { return address == addr ? this : nullptr; }
+
 	// A control transfer to endpoint 0: setup is the 8-byte SETUP packet (9.3); data holds the data stage the
 	// host sends (host to device) or receives what the device returns (device to host, at most wLength bytes)
 	result control(const std::array<u8, 8>& setup, std::vector<u8>& data);
@@ -157,6 +164,9 @@ std::shared_ptr<lv1_usb_device> lv1_usb_make_dualshock3(u32 player);
 
 // The console's internal Bluetooth module (a USB HCI controller)
 std::shared_ptr<lv1_usb_device> lv1_usb_make_bluetooth_module();
+
+// The CECHA01's internal USB hub (a GL852) with the devices on its four downstream ports (null: nothing)
+std::shared_ptr<lv1_usb_device> lv1_usb_make_gl852_hub(std::array<std::shared_ptr<lv1_usb_device>, 4> devices);
 
 // A load or store of size bytes at offset offset of a controller's OHCI register window (the OHCI registers
 // and the Sony ones after them). data holds the bytes in storage order.

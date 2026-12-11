@@ -208,6 +208,7 @@ target_sources(rpcs3_emu PRIVATE
     Cell/lv1/lv1_flash.cpp
     Cell/lv1/lv1_usb_ds3.cpp
     Cell/lv1/lv1_usb_bt.cpp
+    Cell/lv1/lv1_usb_hub.cpp
     Cell/lv1/lv1_gpu.cpp
     Cell/lv1/ps2_bridge.cpp
     Cell/lv1/lv1_usb.cpp

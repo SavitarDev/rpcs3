@@ -438,6 +438,9 @@
     <ClCompile Include="Emu\Cell\lv1\lv1_usb_bt.cpp">
       <Filter>Emu\Cell\lv1</Filter>
     </ClCompile>
+    <ClCompile Include="Emu\Cell\lv1\lv1_usb_hub.cpp">
+      <Filter>Emu\Cell\lv1</Filter>
+    </ClCompile>
     <ClCompile Include="Emu\Cell\lv1\lv1_gpu.cpp">
       <Filter>Emu\Cell\lv1</Filter>
     </ClCompile>

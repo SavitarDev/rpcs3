@@ -33,7 +33,7 @@ Under `rpcs3/Emu/Cell/lv1/` unless a path is given:
 | `lv1.h`, `lv1.cpp` | the partition's state and the hypervisor calls: interrupts, address spaces, the repository, device mapping, logical SPEs, the virtual UART, storage, PCI, the RSX's registers, video input and audio block |
 | `lv1_gpu.h`, `lv1_gpu.cpp` | the RSX calls served by the emulator's `sys_rsx` |
 | `lv1_usb.h`, `lv1_usb.cpp` | the OHCI and EHCI host controllers |
-| `lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp` | the two USB devices: a DualShock 3 and the Bluetooth module |
+| `lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`, `lv1_usb_hub.cpp` | the USB devices: a DualShock 3, the Bluetooth module and the internal hub |
 | `lv1_bdvd.h`, `lv1_bdvd.cpp` | the BD drive: its own answers, a host optical drive, a folder, an image |
 | `lv1_iso9660.h`, `lv1_iso9660.cpp` | the ISO 9660 volume a folder is served as; a disc image |
 | `lv1_flash.h`, `lv1_flash.cpp` | the flash's layout, and its region 2 made from `/dev_flash` |
@@ -891,8 +891,8 @@ and descriptors (the Linux PS3 glue):
   walked (QH, iTD, siTD, FSTN), the doorbell, frame list rollover, interrupts.
 - Device DMA reaches the partition's memory through the DMA regions and mappings lv1 keeps
   (`lv1_map_device_dma_region`), from the thread's own view of the memory.
-- Two devices are attached, both proofs of concept (see "Proof of concept"): a DualShock 3 on controller 1
-  and the internal Bluetooth module on controller 2.
+- Three devices are attached, all proofs of concept (see "Proof of concept"): the internal hub on controller 1
+  with a DualShock 3 behind it, and the internal Bluetooth module on controller 2.
 
 ## Not determined yet (the emulation stops there)
 
@@ -904,8 +904,8 @@ and descriptors (the Linux PS3 glue):
 - The end of interrupt of an I/O interrupt outlet, which re-arms its interrupt source.
 - **The SPEs' other registers**: the privilege 2 registers but SPU_LSLR, SPU_Cfg and the SLB loads, the
   shadow registers but the execution state, and class 1 interrupts (MFC translation faults).
-- **The devices on the USB ports**: the card reader, the internal hub and what is plugged in. The Bluetooth
-  module and one pad are proofs of concept.
+- **The devices on the USB ports**: the card reader and what is plugged in. The Bluetooth module, the internal
+  hub and one pad are proofs of concept.
 - **The Gigabit Ethernet device's traffic**: descriptors, DMA and interrupts, a link up, and the calls 185..190, 195
   and 196, which ps2_emu does not make with the link down.
 - **The storage commands** other than the ones listed under "Storage commands", and the contents of the
@@ -1183,10 +1183,18 @@ Its system manager, as modelled:
   service 8 with 0x1f from lv2's boot and the check at 0x2642d8. The other services arriving at `_sysm_proxy`
   (4, 20 and the even ones from 14) stop.
 
-### USB devices (`lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`)
+### USB devices (`lv1_usb_ds3.cpp`, `lv1_usb_bt.cpp`, `lv1_usb_hub.cpp`)
 
-- A **DualShock 3** (054c:0268) sits on root port 0 of controller 1. On the console the front ports are behind
-  an internal hub. Its descriptors and input report are the public ones; feature report 0x01 is `01 04 00 0b 0c`
+- The **internal hub**, the CECHA01's GL852 (psdevwiki GL852), sits on root port 1 of controller 1, where
+  ps2_emu looks for it: it keeps the device on each root port (0x31378, called per port from 0x37120), takes
+  the one on port 1 for the internal hub and keeps it from the IOP (0x31d60 -> 0x3202c, "An internal hub is not
+  recognized"), and gives a device behind it to the IOP's USB port 1 or 2 by the parity of its hub port
+  (0x32094). The hub is a USB 2.0 hub class device with four ports, working at full speed under the OHCI and
+  repeating transactions to the device on an enabled port. It reports itself self-powered: ps2_emu's power
+  check (0x3e72c -> 0x33e5c) fails `sceUsbdSetConfiguration` with -20 for a 500 mA device behind a
+  bus-powered hub. Its descriptors are made up but for Genesys Logic's vendor id, 05e3.
+- A **DualShock 3** (054c:0268) sits on port 1 of the internal hub; which hub port the first front port is
+  wired to is not known. Its descriptors and input report are the public ones; feature report 0x01 is `01 04 00 0b 0c`
   and zeroes, 0xf2 carries a made-up Bluetooth address, GET_REPORT of output report 1 is answered with the
   input report. The status bytes are those of a wired pad, charging or charged as the host's pad reports its
   battery (hid-sony's `sixaxis_raw_event`), and the motion sensors (bytes 41..48, most significant byte first)
@@ -1201,7 +1209,7 @@ Its system manager, as modelled:
   port 0 of controller 2 and is taken to be a high-speed device, because in the model ps2_emu only runs that
   controller's EHCI. Its HCI answers are a generic controller's, its address is made up, CSR BCCMD requests
   (0xfc00) succeed and echo, and there is no radio.
-- Transactions complete at once, a port reset is instantaneous, isochronous transfers stop the emulation, and
+- Transactions complete at once, a port reset (root or hub port) is instantaneous, isochronous transfers stop the emulation, and
   an HCCA write while HcHCCA is not mapped is dropped.
 
 ### The PS2 bridge and the EE+GS core

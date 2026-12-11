@@ -355,6 +355,7 @@
     <ClCompile Include="Emu\Cell\lv1\lv1_flash.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_usb_ds3.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_usb_bt.cpp" />
+    <ClCompile Include="Emu\Cell\lv1\lv1_usb_hub.cpp" />
     <ClCompile Include="Emu\Cell\lv1\lv1_gpu.cpp" />
     <ClCompile Include="Emu\Cell\lv1\ps2_bridge.cpp" />
     <ClCompile Include="Emu\Cell\lv2\sys_sm.cpp" />

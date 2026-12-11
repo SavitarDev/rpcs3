@@ -2497,14 +2497,16 @@ namespace
 			usb.ehci_interrupt = [&lv1s, ehci_interrupt]() { raise_sb_interrupt(lv1s, ehci_interrupt); };
 
 			// The pads: controller 1 is the one ps2_emu runs the OHCI of (its EHCI is never started, so every
-			// device on its ports is the OHCI's), which carries the front ports. A DualShock 3 wired to the first
-			// one plays the emulator's first pad.
-			// APPROXIMATION: on the console the front ports hang off an internal hub (the Linux PS3 overview);
-			// the pad is on the root port itself, which ps2_emu's device table also accepts (a device whose
-			// parent hub is 0, 0x31d88).
+			// device on its ports is the OHCI's), which carries the front ports. On the CECHA01 they hang off the
+			// internal GL852 hub (psdevwiki GL852), on root port 1: ps2_emu keeps the device on each root port
+			// (0x31378, called per port from 0x37120) and takes the one on port 1 for the internal hub, which it
+			// keeps from the IOP (0x31d60 -> 0x3202c). It gives a device on that hub to the IOP's USB port 1 or
+			// 2 by the parity of its hub port (0x32094: odd ports to the first). A DualShock 3 on hub port 1
+			// plays the emulator's first pad. PROOF OF CONCEPT (lv1_usb_hub.cpp): which hub port the first
+			// front port is wired to is not known.
 			if (dev_id == 1)
 			{
-				lv1_usb_attach(usb, 0, lv1_usb_make_dualshock3(0));
+				lv1_usb_attach(usb, 1, lv1_usb_make_gl852_hub({lv1_usb_make_dualshock3(0), nullptr, nullptr, nullptr}));
 			}
 
 			// The internal Bluetooth module: on a root port of controller 2, whose EHCI ps2_emu runs and whose
