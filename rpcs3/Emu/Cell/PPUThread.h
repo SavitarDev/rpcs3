@@ -184,6 +184,11 @@ struct ppu_supervisor_state
 	u32 dec_value = 0x7fffffff;
 	u64 dec_timebase = 0;
 
+	// The host's time stamp counter at or before which DEC cannot have gone negative, so that the interpreter can
+	// look at the Decrementer before every instruction without reading the timebase (ppu_supervisor_check_interrupts
+	// sets it; 0 makes the next instruction look)
+	u64 dec_tsc_deadline = 0;
+
 	// External interrupt condition raised by lv1 (virtual interrupt plugs), taken at 0x500 while MSR[EE]=1
 	atomic_t<u32> external_pending{0};
 
@@ -243,6 +248,7 @@ struct ppu_supervisor_state
 	{
 		dec_value = value;
 		dec_timebase = timebase;
+		dec_tsc_deadline = 0;
 	}
 
 	// A Decrementer exception exists while bit 0 of DEC is set (Book III 6.3)

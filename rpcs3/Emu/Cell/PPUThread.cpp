@@ -3095,10 +3095,30 @@ bool ppu_supervisor_check_interrupts(ppu_thread& ppu, u64 next_addr)
 		return true;
 	}
 
-	if (sv.dec_exception(lv1_timebase()))
+	const u64 timebase = lv1_timebase();
+	const u64 tsc = utils::get_tsc();
+
+	if (sv.dec_exception(timebase))
 	{
+		sv.dec_tsc_deadline = 0;
 		ppu_supervisor_interrupt(ppu, 0x900, next_addr);
 		return true;
+	}
+
+	// DEC goes negative after its value + 1 more ticks of the timebase. The emulator's timebase counts the host's
+	// time stamp counter at lv1_timebase_freq * clocks_scale / 100 ticks for tsc_freq (get_timebased_time,
+	// lv1_timebase): the deadline is that many counts on, less one for the roundings. Without a known counter
+	// frequency every instruction looks.
+	if (const u64 tsc_freq = utils::get_tsc_freq())
+	{
+		const u64 ticks = u64{sv.read_dec(timebase)} + 1;
+		const u64 scale = std::max<u64>(g_cfg.core.clocks_scale, 1);
+		const u64 counts = static_cast<u64>(u128_from_mul(ticks * 100, tsc_freq) / (lv1_timebase_freq * scale));
+		sv.dec_tsc_deadline = tsc + (counts ? counts - 1 : 0);
+	}
+	else
+	{
+		sv.dec_tsc_deadline = 0;
 	}
 
 	return false;
@@ -3135,8 +3155,6 @@ void ppu_thread::exec_task()
 	const auto cache = vm::g_exec_addr;
 	const auto mem_ = vm::g_base_addr;
 
-	// Instructions run since the Decrementer was last looked at (see below)
-	u32 dec_countdown = 0;
 
 	while (true)
 	{
@@ -3148,14 +3166,13 @@ void ppu_thread::exec_task()
 		// A guest operating system takes its External and Decrementer interrupts between instructions, with
 		// cia being the next one to execute. It runs one instruction at a time, so that an instruction whose
 		// address translation fails can be restarted: the storage interrupt saves its address in SRR0.
-		// APPROXIMATION: the External condition is looked at before every instruction, the Decrementer (a
-		// timebase read, costlier than most instructions) every 256: at most 256 instructions late, some tens of
-		// nanoseconds on the console.
+		// Both conditions are looked at before every instruction: the External one as lv1 raises it, the
+		// Decrementer, while MSR[EE] lets it be taken, once the host's time stamp counter passes the point before
+		// which DEC cannot have gone negative (dec_tsc_deadline), so that the timebase is read only then.
 		if (supervisor) [[unlikely]]
 		{
-			if (supervisor->external_pending || !dec_countdown--)
+			if (supervisor->external_pending || ((supervisor->msr & ppu_msr::ee) && utils::get_tsc() >= supervisor->dec_tsc_deadline))
 			{
-				dec_countdown = 255;
 				ppu_supervisor_check_interrupts(*this, cia);
 			}
 
