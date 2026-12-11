@@ -60,11 +60,6 @@ error_code sys_io_buffer_create(ppu_thread& ppu, u32 block_count, u32 block_size
 		return CELL_EINVAL;
 	}
 
-	if (!blocks)
-	{
-		fmt::throw_exception("sys_io_buffer_create(): an alignment of 0 (a stride of 0 in 0x928a0) has not been followed");
-	}
-
 	// 0x92474: the page size the flags select; flags with none of the three stop lv2
 	u64 page_size = 0;
 
@@ -85,7 +80,11 @@ error_code sys_io_buffer_create(ppu_thread& ppu, u32 block_count, u32 block_size
 		fmt::throw_exception("sys_io_buffer_create(): flags 0x%x select no page size; lv2 stops there (0x924d4)", unk1);
 	}
 
-	io->stride = utils::align<u64>(block_size, blocks);
+	// 0x92920: the stride is (block size + alignment - 1) & -alignment, so an alignment of 0 (which the power of two
+	// test lets through) gives a stride of 0 and a size of 0: every block is at the start of the pages. lv2's page
+	// allocator (0x600c0 -> 0x75e2c -> 0x655b4 -> 0x66ebc) takes 0 pages as the first free page with none marked
+	// used, as the model's pool does.
+	io->stride = blocks ? utils::align<u64>(block_size, blocks) : 0;
 	io->page_size = page_size;
 	io->size = utils::align<u64>(block_count * io->stride, page_size);
 
