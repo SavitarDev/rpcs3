@@ -1250,7 +1250,10 @@ ps2_emu's IOP.
   signal has the timing of the GS's format (NTSC-480I, PAL-576I, NTSC-480P, NTSC-1080I, NTSC-240P, PAL-288P, the
   formats ps2_emu takes in, 0x783bc) and its fields are the GS's, in order and each with its parity, one every
   field's time on a fixed grid (a field that comes later than its slot begins on the next one; the grid begins
-  again when the format changes): the lines and scan of a field in 0x200290, by which ps2_emu tells the format
+  again when the format changes; with more than one field waiting besides the newest the oldest two are dropped,
+  since the core and the grid run at the same rate and fields that piled up while the EE caught up after a slow
+  stretch of the host would otherwise stay queued for good, six of them, 88 ms between the game and the screen,
+  where a field now waits about 22 ms): the lines and scan of a field in 0x200290, by which ps2_emu tells the format
   (262/0xc, 313/0xc, 525, 563, 262/0x8, 313/0x8), the line and the field parity in 0x200294, and when a field ends
   the GS's last field of the parity captured. The capture window is ps2_emu's own (0x7642c, from its timing table
   0x767f8): 0x200280 the first video clock and line (476 and 18 for 480i, 244 and 36 for 480p, 235 and 20 for

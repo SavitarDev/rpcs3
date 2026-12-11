@@ -64,8 +64,10 @@ uint32_t  ps2_chip_iop_register_read(ps2_chip* chip, uint32_t iop_addr);
 `ps2_chip_run` and `ps2_chip_ee_pc` are declared too; the host calls neither today.
 
 1. **Create.** Called once per boot, when ps2_emu enables the bridge. `iop_ram` and `rom` stay valid until
-   `ps2_chip_destroy`. The core must be able to be created again in the same process after a destroy (RPCS3
-   restarts emulation without restarting the process).
+   `ps2_chip_destroy`. The core must be able to be created again in the same process after a destroy: RPCS3
+   restarts emulation without restarting the process, and ps2_emu's own menu (the PS button) takes its
+   partition down for Quit Game (back to the XMB) and Reset Game (ps2_emu boots again in the same run, and
+   creates the core again when it enables the bridge).
 2. **The BIOS.** The EE's boot ROM is `rom`: ps2_emu copies the BIOS it carries in its own image into the ROM
    window before it enables the bridge **[RE: ps2_emu logs "EMU_START" then stores the enable]**. Do not load a
    BIOS file. `rom` is 4 MB; map it where the EE has its ROM (0x1fc00000) and reset to 0xbfc00000.
@@ -184,6 +186,12 @@ what a core of yours has to do too:
 - **No work on the EE thread that the console does elsewhere.** Whatever the EE thread spends outside the EE
   (drawing, handing a picture over) is time in which it answers no register access. The reference core keeps
   PCSX2's rasterizer threads, and RPCS3 converts the pictures for the RSX's video input on its own thread.
+- **A start of SIF0 before the store returns.** ps2_emu's IOP refills the source of a SIF0 transfer as soon
+  as its store to channel 9's CHCR (bit 24) is done: mcserv sends a memory card file in pieces of 0x2000 bytes
+  from the same IOP buffer (0x86a00 in Grand Theft Auto: San Andreas). A core that queues that store and starts
+  the transfer later sends the start of the next piece in place of this one's (some 0x3e0 bytes of every
+  piece), and the game reports its save as damaged ("Load Failed"). The reference core carries out a store that
+  starts SIF0 before `ps2_chip_iop_register_written` returns; a start of SIF1 (channel 10) is still queued.
 - **PCSX2's event scheduling.** With no IOP event pending, `iopEventTest` has to schedule the next look at the
   IOP a short way ahead (PCSX2's `iopWaitCycles`, 384 IOP cycles): the EE's event test converts the distance
   to EE cycles in an `int`, and a far one overflows there into an event test every 48 EE cycles.
@@ -213,8 +221,16 @@ scaling. That DX and DY count from the syncs' leading edges is an approximation.
 core's, in the order `field` hands them over, one every field's time of the format on a fixed grid; its format,
 line counter and parity, which ps2_emu polls, follow them. ps2_emu's display loop follows the display's vertical blank (the frame limit is
 set to "PS3 Native" at 59.94 Hz), a clock of the same rate, and the signal is put half a field away from it, an
-approximation (see lv1.md, "Video input"); with PAL the display stays at NTSC's rate. A core cannot fix any of
-this from its side; give the signal, the right `field` and the format.
+approximation (see lv1.md, "Video input"); the display's vertical blank follows the rate of the video mode
+ps2_emu sets. The model queues the core's fields only to take up the host's jitter: with more than one waiting
+besides the newest, the oldest two go (in pairs, so that the parities still alternate), and a field waits about
+22 ms before it begins. A core that hands its fields over in bursts loses fields rather than adding delay
+between the game and the screen. A core cannot fix any of this from its side; give the signal, the right
+`field` and the format.
+
+The mode ps2_emu outputs is not the core's either: it takes it once, at boot, from the display settings the XMB
+passes (lv1.md, "The system manager"). When those settings allow a 50 Hz mode and the PS/PS2 upscaler is off,
+ps2_emu outputs 576p at 50 Hz, and an NTSC game's 60 fields a second are shown at 50 whatever the core does.
 
 ## What is established and what is not
 

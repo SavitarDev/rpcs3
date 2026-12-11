@@ -54,17 +54,21 @@ The addresses cited are those of the 4.93 images. No other firmware version is h
 3. Point `/dev_ps2disc/` (Virtual File System settings, or `vfs.yml`) at a PS2 disc: the root of a host optical
    drive holding the disc (`D:/`, Windows only), a folder holding the disc's files, or a disc image (an `.iso`
    file, both layers of a dual-layer DVD), named itself or as the only one in a folder with no SYSTEM.CNF.
-4. Boot `dev_flash/ps2emu/ps2_emu.self`. The "PS2 Emulator" tab of the settings chooses how the core runs and
-   whether ps2_emu's IOP core is interpreted or compiled.
+4. Boot the firmware's `dev_flash/vsh/module/vsh.self`. The XMB shows the disc as "PlayStation®2 Format Disc";
+   starting it shuts the GameOS partition down and boots ps2_emu's partition in the same run, as the console does,
+   with the XMB's boot parameters (the memory cards chosen for the game, the language, the display settings).
+   ps2_emu's own menu (the PS button) works: Quit Game goes back to the XMB, Reset Game boots ps2_emu again and
+   Turn Off the System turns the console off. `dev_flash/ps2emu/ps2_emu.self` can also be booted directly, without
+   those parameters. The "PS2 Emulator" tab of the settings chooses how the core runs and whether ps2_emu's IOP
+   core is interpreted or compiled.
 
 ### The disk
 
 ps2_emu keeps its memory cards as files on the PS3's disk (`/savedata/vmc/*.VM2` of the GameOS's UFS2 file
 system, region 1) and reads and writes the disk itself, sector by sector. The model's region 1 is the
 emulator's `/dev_hdd0`, so the cards are the `.VM2` files the XMB manages, and a save is in the file at once.
-The card a game uses is chosen by the XMB on the console (`/tmp/game/ps2bootparam.dat`, written when it starts
-the PS2 mode); booted directly, ps2_emu has no boot parameters and the card is assigned in its own menu at
-every boot.
+The card a game uses is chosen by the XMB (`/tmp/game/ps2bootparam.dat`, written when it starts the PS2 mode);
+booted directly, ps2_emu has no boot parameters and the card is assigned in its own menu at every boot.
 
 Log channels: `lv1` (the hypervisor calls), `ps2_emu` (the guest's own printf), `ps2_bridge`, `ps2_chip` (the
 core's messages), `lv1_usb`, `lv1_ds3`, `lv1_bt`, `lv1_bdvd`, `lv1_iso9660`, `lv1_flash` and `lv1_disk`. Most of what the
@@ -72,7 +76,8 @@ model does is logged at trace level.
 
 ## What works
 
-Tested with a PCSX2-based core (kept outside this repository) and one game, Persona 3 FES (NTSC), on Windows:
+Tested with a PCSX2-based core (kept outside this repository) on Windows, with Persona 3 FES (NTSC) and Grand
+Theft Auto: San Andreas (NTSC, v3.00):
 
 - ps2_emu boots and starts its PS2 emulation, the BIOS runs, the disc is recognised, and the game runs at
   speed in the scenes tried (menus, the opening movie, the first hours' locations).
@@ -83,6 +88,10 @@ Tested with a PCSX2-based core (kept outside this repository) and one game, Pers
   to it and loads the save back, and the XMB shows the saves.
 - Full speed in the scenes measured (the dormitory, menus, the opening): the EE at 59.94 vertical blanks a
   second and the game at its 30 frames a second, with the sound continuous.
+- Grand Theft Auto: San Andreas from the XMB to the game: the EE at 59.94 vertical blanks a second while walking
+  through Los Santos, its thread idle 15 to 25% of the time; RPCS3 shows 60 frames a second when ps2_emu outputs a
+  60 Hz mode (see "Video"). A memory card assigned in the game's own menu loads its save.
+- ps2_emu's PS-button menu: Quit Game, Reset Game and Turn Off the System.
 
 Nothing else has been tested.
 
@@ -101,10 +110,17 @@ Nothing else has been tested.
   and 4:3 for 480i and 480p when booted directly, since the 16:9 variants come from the XMB's parameter. A game
   set to 16:9 in an SD mode is therefore shown squeezed, as on a console whose TV type is 4:3. The block's own timing of fields is not modelled (see "Open problems"). In the opening movie of a new game some pictures show wide horizontal stripes (for example
   at the "NEVER" title); whether that is the movie's own effect or the model's has not been determined.
-- **The settings the XMB passes.** Booted directly there is no inter-lpar parameter (the first 0x4f0 bytes of
-  the XMB's `ps2bootparam.dat`), so ps2_emu uses its defaults: the enter button is circle, the language is its
-  default, the memory cards are not assigned, and the PS2's clock reads zero, which saves record as
-  31/12/2069.
+- **The display mode.** ps2_emu takes its output mode once, at boot, from the display settings the XMB passes
+  (`lv1.md`, "The system manager"). With the PS/PS2 upscaler off and a 50 Hz mode allowed by the XMB's HDMI
+  settings it outputs 576p at 50 Hz, and an NTSC game is shown at 50 frames a second: an emulator dev_flash2 whose
+  settings came that way did so until the XMB's Restore Default Settings and its initial setup, after which
+  ps2_emu output 1080p at 59.94 Hz with the upscaler on.
+- **Booted directly.** There is no inter-lpar parameter (the first 0x4f0 bytes of the XMB's
+  `ps2bootparam.dat`), so ps2_emu uses its defaults: the enter button is circle, the language is its default,
+  the memory cards are not assigned, and the PS2's clock reads zero, which saves record as 31/12/2069.
+- **Grand Theft Auto: San Andreas** puts few or no cars and pedestrians in its streets, although its population
+  files (`POPCYCLE.DAT`, `CARGRP.DAT`, `PEDGRP.DAT`) and the car and pedestrian models it streams from `GTA3.IMG`
+  reach the EE's memory intact; the cause has not been found.
 - Rumble and the pad's LEDs, the network, PAL, PlayStation 1 discs (`ps1_emu`), the other PS2 emulators of
   later models (`ps2_gxemu`, `ps2_netemu`), and anything but Windows for the host drive and for loading the
   core.
@@ -119,29 +135,32 @@ instruction of the 4.93 image.
 The EE+GS core runs on a thread of its own and is held to the console's clock (see "Timing" in
 `PS2_CORE_INTEGRATION.md`); the RSX's video input converts and stores each field of the GS's signal on a thread of its
 own too, so that the EE does not wait for it. In the scenes measured the EE's thread is idle about three
-quarters of the time.
+quarters of the time with Persona 3 FES and 15 to 25% of it with Grand Theft Auto: San Andreas.
+
+Most of the host threads that show as busy are waiting in a loop, as their code does on the console: ps2_emu's
+IOP thread between the slices of its core (its scheduler's count goes on at the same rate whether the scheduler
+is interpreted or compiled), an SPE program's idle loop, the RSX waiting for a semaphore and PCSX2's rasterizer
+threads. Between the game and the screen the GS's fields wait about 22 ms in the video input before they begin
+(`lv1.md`, "Video input"); the pad is read every 1 to 3 ms.
 
 ## Open problems
 
 The complete lists are at the end of `lv1.md`. The ones that matter most for going on:
 
-1. **Starting the PS2 mode from the XMB.** The XMB's `game_ext_plugin` writes the boot parameters (the cards
-   chosen for the game among them) and asks the system to boot the PS2 partition; neither the XMB seeing a PS2
-   disc nor that boot is implemented, so ps2_emu is booted directly and forgets the cards.
-2. **The RSX's video input.** ps2_emu points the capture at a destination per field parity, which the model
+1. **The RSX's video input.** ps2_emu points the capture at a destination per field parity, which the model
    follows, and the GS's signal is captured as it is put out, a texel for each video clock and a line for each
    line, without scaling, its fields in the order and parity the GS puts them out; where the capture window lies
    in the signal is an approximation. ps2_emu's loop follows the display's vertical blank, a separate clock of
    the same frequency, and the phase between the two is an approximation chosen to keep the jitter of the host
    away from a field's end (P3: 4 of 6040 fields captured twice or not at all, at a host stall). The block's own timing (when a field is captured against the line counter ps2_emu reads) is not
    modelled.
-3. **The IOP side's speed.** Each register access of ps2_emu's IOP is a round trip to an SPU program through
+2. **The IOP side's speed.** Each register access of ps2_emu's IOP is a round trip to an SPU program through
    RPCS3's threads, some 30 for each SIF exchange. A game that asks an IOP RPC server again as soon as it
    answers needs the exchange done before the EE's next command, or the IOP's other threads starve and the game
    never turns its display on ("Timing" in `PS2_CORE_INTEGRATION.md`). It is fast enough with Persona 3 FES
    now; a slower host may not be.
-4. **The clock.** The EE is held to the host's clock and ps2_emu's IOP runs as fast as RPCS3 runs it; how close
-   that comes to the console's timing between the two has not been measured.
-5. **lparmgr's services**, which are answered by hand. Running lv1's own lparmgr image would replace them.
-6. **Re-verification.** The followed part was written against lv1 4.93 over several months and has not been
+3. **The clock.** The EE is held to the host's clock and ps2_emu's IOP keeps its own time; how close that comes
+   to the console's timing between the two has not been measured.
+4. **lparmgr's services**, which are answered by hand. Running lv1's own lparmgr image would replace them.
+5. **Re-verification.** The followed part was written against lv1 4.93 over several months and has not been
    re-checked address by address since the code was reorganised.
