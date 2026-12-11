@@ -141,12 +141,24 @@ namespace
 			r[0] = 0x01;
 			r[6] = r[7] = r[8] = r[9] = 0x80;
 
-			// PROOF OF CONCEPT: the state bytes as a wired pad reports them with a full battery, and the motion
-			// sensors at rest; not read from the host's pad
-			r[29] = 0x02; // plugged in
-			r[30] = 0xee; // charged
-			r[31] = 0x10; // USB
-			r[40] = 0x02; r[42] = 0x02; r[44] = 0x02; r[46] = 0x02;
+			// The pad's state: plugged in (29), charging on the cable, 0xee, or charged, 0xef (30; Linux's hid-sony,
+			// sixaxis_raw_event), on USB (31). The motion sensors (41..48, most significant byte first): the
+			// accelerometer's X, Y and Z and the gyro, 10-bit values that rest at 512, 399 (1 g, 113 a g), 512 and
+			// 512, as the host's pad gives them to cellPad.
+			r[29] = 0x02;
+			r[30] = 0xee;
+			r[31] = 0x10;
+
+			const auto put_sensor = [&](u32 index, u16 value)
+			{
+				r[41 + index * 2] = static_cast<u8>(value >> 8);
+				r[42 + index * 2] = static_cast<u8>(value);
+			};
+
+			put_sensor(0, DEFAULT_MOTION_X);
+			put_sensor(1, DEFAULT_MOTION_Y);
+			put_sensor(2, DEFAULT_MOTION_Z);
+			put_sensor(3, DEFAULT_MOTION_G);
 
 			std::lock_guard lock(pad::g_pad_mutex);
 			const auto handler = pad::get_pad_thread(true);
@@ -165,6 +177,19 @@ namespace
 
 			const auto& pad = pads[player];
 			u32 digital1 = 0, digital2 = 0;
+
+			if (pad->m_battery_level >= 100)
+			{
+				r[30] = 0xef;
+			}
+
+			for (const auto& sensor : pad->m_sensors)
+			{
+				if (sensor.m_offset >= CELL_PAD_BTN_OFFSET_SENSOR_X && sensor.m_offset <= CELL_PAD_BTN_OFFSET_SENSOR_G)
+				{
+					put_sensor(sensor.m_offset - CELL_PAD_BTN_OFFSET_SENSOR_X, std::min<u16>(sensor.m_value, 1023));
+				}
+			}
 
 			// The pressure byte of each digital button, from its value (RPCS3 gives 0..255)
 			const auto pressure_index = [](u32 offset, u32 key) -> int
@@ -251,15 +276,17 @@ namespace
 			case 0x01:
 			{
 				// PROOF OF CONCEPT: what a DualShock 3 answers starts 01 04 00 0b 0c (bytes 3..4: the kind ps2_emu
-				// tests); the bytes after those are not known to the model and read as 0
+				// tests); the bytes after those are not known to the model and read as 0. A host's own DualShock 3
+				// cannot be asked: on Windows its driver answers feature report 0xf2 with the input report.
 				const u8 head[]{0x01, 0x04, 0x00, 0x0b, 0x0c};
 				std::memcpy(r.data(), head, std::min<usz>(sizeof(head), r.size()));
 				break;
 			}
 			case 0xf2:
 			{
-				// The pad's own Bluetooth device address at bytes 4..9 (f2 ff ff 00, then the address).
-				// PROOF OF CONCEPT: every pad has its own; the model's is made up.
+				// The pad's own Bluetooth device address at bytes 4..9, most significant byte first (f2 ff ff 00,
+				// then the address; Linux's hid-sony, sony_check_add). PROOF OF CONCEPT: every pad has its own; the
+				// model's is made up.
 				const u8 head[]{0xf2, 0xff, 0xff, 0x00, 0x00, 0x19, 0xc1, 0x00, 0x00, static_cast<u8>(player + 1)};
 				std::memcpy(r.data(), head, std::min<usz>(sizeof(head), r.size()));
 				break;
@@ -304,9 +331,9 @@ namespace
 				{
 					data = feature_report(report_id, length);
 
-					// Linux's hid-sony turns a wired pad's input reports on by reading feature report 0xf2
-					// (sixaxis_set_operational_usb); ps2_emu also sends 0xf4. PROOF OF CONCEPT: which of the two the
-					// pad itself needs is not known; either starts the reports.
+					// Reading feature report 0xf2 puts a wired pad in its operational mode, in which it sends its
+					// input reports (Linux's hid-sony, sixaxis_set_operational_usb); feature report 0xf4 42 03 does
+					// that over Bluetooth (sixaxis_set_operational_bt).
 					if (report_id == 0xf2)
 					{
 						reporting = true;
@@ -338,11 +365,8 @@ namespace
 					output_report(report);
 				}
 
-				// Feature report 0xf4 42 0c 00 00 starts the input reports on the IN endpoint
-				if (report_type == 3 && report_id == 0xf4 && data.size() >= 2 && data[0] == 0x42 && (data[1] & 0x0c))
-				{
-					reporting = true;
-				}
+				// Feature report 0xf4 (42 0c 00 00 from ps2_emu) is the Bluetooth link's; on the cable the pad
+				// reports once 0xf2 has been read (above)
 
 				return result::ack;
 			}

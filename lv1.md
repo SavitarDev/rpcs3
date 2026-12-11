@@ -1200,7 +1200,12 @@ Its system manager, as modelled:
 - A **DualShock 3** (054c:0268) sits on root port 0 of controller 1. On the console the front ports are behind
   an internal hub. Its descriptors and input report are the public ones; feature report 0x01 is `01 04 00 0b 0c`
   and zeroes, 0xf2 carries a made-up Bluetooth address, GET_REPORT of output report 1 is answered with the
-  input report, the status bytes are those of a wired, charged pad, and the motion sensors are at rest. The output
+  input report. The status bytes are those of a wired pad, charging or charged as the host's pad reports its
+  battery (hid-sony's `sixaxis_raw_event`), and the motion sensors (bytes 41..48, most significant byte first)
+  are the host's pad's, at rest for a pad without them. The pad sends its input reports once feature report 0xf2
+  has been read (hid-sony's `sixaxis_set_operational_usb`; 0xf4 `42 03` is the Bluetooth link's). A host's own
+  DualShock 3 cannot answer the feature reports for the model: on Windows its driver gives its input report as
+  feature report 0xf2. The output
   report (hid-sony's `sixaxis_output_report`) drives the host pad's motors as cellPad does (small 0 or 1, large 0
   to 255); a duration of 0xff runs a motor until the next report, the unit of the others is not public (logged),
   and the LEDs (ps2_emu lights LED 1 for player 1) stay RPCS3's own on the host's pad.
