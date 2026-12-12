@@ -91,7 +91,11 @@ Theft Auto: San Andreas (NTSC, v3.00):
 - Grand Theft Auto: San Andreas from the XMB to the game: the EE at 59.94 vertical blanks a second while walking
   through Los Santos, with cars and pedestrians in the first street; RPCS3 shows 60 frames a second when ps2_emu
   outputs a 60 Hz mode (see "Video"). A memory card assigned in the game's own menu loads its save.
-- ps2_emu's PS-button menu: Quit Game, Reset Game and Turn Off the System.
+- ps2_emu's PS-button menu: Quit Game, Reset Game and Turn Off the System. Reset Game, and starting the disc
+  again from the XMB after Quit Game, boot the game again with ps2_chip 0.2.0 or later (earlier versions stopped
+  on a black screen in the second boot).
+- Eject and Insert Disc on the XMB: the GameOS hears of the change through the drive's
+  device event, and what the drive holds stays across the boot of ps2_emu.
 
 Nothing else has been tested.
 

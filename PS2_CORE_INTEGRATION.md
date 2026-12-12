@@ -72,7 +72,12 @@ uint32_t  ps2_chip_iop_register_read(ps2_chip* chip, uint32_t iop_addr);
    window before it enables the bridge **[RE: ps2_emu logs "EMU_START" then stores the enable]**. Do not load a
    BIOS file. `rom` is 4 MB; map it where the EE has its ROM (0x1fc00000) and reset to 0xbfc00000.
 3. **Reset.** `ps2_chip_reset` starts the EE. **[MODEL]** The reference core runs the EE on a thread of its
-   own from here on; the host never drives it. The thread must stop in `ps2_chip_destroy`.
+   own from here on; the host never drives it. The thread must stop in `ps2_chip_destroy`. A reset must also
+   clear whatever state of the previous core outlives its destroy. **[OBS]** PCSX2's recompiler keeps the
+   protection of each page of the EE's RAM in a static table, and `VMManager::Reset` clears it
+   (`mmap_ResetBlockTracking`) before the caches. A core that left it out ran, after Reset Game or after Quit
+   Game and a new start from the XMB, stale blocks of the first core's kernel: the kernel took SetupHeap
+   (syscall 0x3d) for an undefined syscall and the screen stayed black.
 4. **IOP memory.** The EE reaches the IOP's RAM through the SIF's DMA only (see below); write into `iop_ram`
    directly. ps2_emu's IOP executes from the same memory, so there is nothing to invalidate on the core's side.
 5. **IOP registers.** ps2_emu's software IOP forwards its accesses to four register blocks to the bridge, and
@@ -179,14 +184,14 @@ what a core of yours has to do too:
   EE thread goes on once they are done. Waking the EE thread for each access and waiting to be woken in turn
   cost a read about 40 microseconds; carried out at once it costs about 2.
 - **The EE at the console's clock.** The EE thread compares its cycles (294.912 MHz) with the host's clock at
-  every event test and waits while it is ahead by more than 250 microseconds, carrying out the IOP side's
-  accesses meanwhile. An EE that ran a frame's cycles in a burst and slept until the vertical blank would see
-  every answer of the IOP a frame late, and a game that talks to the IOP thousands of times while it loads
-  would barely move. An access must not end the wait either: the EE then runs ahead of the host at every access,
-  and a game that times its own work with the EE's timers measures it several times too long. Grand Theft Auto:
-  San Andreas times a streaming step (a call to the IOP's CDSTREAM module included) with timer 2 and generates
-  its traffic only when the step takes less than 4 ms; with the EE ahead at every access it took 2 to 3 ms of the
-  host's time and 12 to 19 ms of the EE's, and the streets stayed empty.
+  every event test and waits while it is ahead by more than 250 microseconds. An EE that ran a frame's cycles
+  in a burst and slept until the vertical blank would see every answer of the IOP a frame late, and a game that
+  talks to the IOP thousands of times while it loads would barely move. An access of the IOP side ends the
+  wait: the EE carries it out and goes on at once, so it answers the IOP as the console's EE would. **[OBS]**
+  Without that answer Persona 3 FES's EE and IOP waited for each other about 17 seconds after the game started,
+  on a black screen. With it, Grand Theft Auto: San Andreas still has its traffic (cars and pedestrians in the
+  streets); the game times a streaming step with timer 2 and generates traffic only when the step takes less
+  than 4 ms, so an EE that runs far ahead of the host while it answers would show up there first.
 - **No work on the EE thread that the console does elsewhere.** Whatever the EE thread spends outside the EE
   (drawing, handing a picture over) is time in which it answers no register access and falls behind the host's
   clock, after which it runs its cycles faster than the console's to catch up. The reference core runs the GS on
